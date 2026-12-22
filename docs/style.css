@@ -1,0 +1,170 @@
+@font-face { font-family: "epv song"; src: url(assets/song.woff2) format("woff2"); font-weight: 400; font-display: swap }
+@font-face { font-family: "epv song"; src: url(assets/song-bold.woff2) format("woff2"); font-weight: 600; font-display: swap }
+@font-face { font-family: "epv kai"; src: url(assets/kai.woff2) format("woff2"); font-display: swap }
+@font-face { font-family: "epv fang"; src: url(assets/fang.woff2) format("woff2"); font-display: swap }
+
+:root {
+  --sans: "PingFang SC", "HarmonyOS Sans SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  --mono: "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  --face: var(--sans);
+  --size: 20px;
+  --w: calc(34 * var(--size));
+  --ease: cubic-bezier(.2, .7, .2, 1);
+}
+/* The same four pages the reader has. */
+:root, [data-theme="white"] { --bg: #fff; --fg: #0d141e; --blue: #1b6fc4; --sel: rgba(36, 147, 238, .25); color-scheme: light }
+[data-theme="sepia"] { --bg: #f5eedc; --fg: #3d3427; --blue: #1f5f9e; --sel: rgba(36, 147, 238, .25); color-scheme: light }
+[data-theme="green"] { --bg: #cee9cf; --fg: #1f2d22; --blue: #155a94; --sel: rgba(36, 147, 238, .28); color-scheme: light }
+[data-theme="dark"] { --bg: #1c1c1d; --fg: #d0d3d8; --blue: #6db4f2; --sel: rgba(36, 147, 238, .32); color-scheme: dark }
+
+* { box-sizing: border-box }
+html { background: var(--bg); scroll-padding-top: 72px; -webkit-text-size-adjust: 100% }
+body {
+  --muted: color-mix(in srgb, var(--fg) 62%, var(--bg));
+  --faint: color-mix(in srgb, var(--fg) 14%, var(--bg));
+  --card: color-mix(in srgb, var(--fg) 7%, var(--bg));
+  --pane: 36vw;
+  margin: 0; padding-right: var(--pane);
+  background: var(--bg); color: var(--fg);
+  font: 400 var(--size)/1.8 var(--face);
+  font-synthesis: none; -webkit-font-smoothing: antialiased;
+  transition: background-color .2s var(--ease), color .2s var(--ease);
+}
+#book { width: min(34em, 100% - 80px); margin: 0 auto; padding: 0 0 25vh }
+section { padding-top: 6.5em }
+h1, h2 { font-weight: 600; line-height: 1.3; margin: 0; text-wrap: balance }
+h1 { font-size: 2.8em; letter-spacing: -.01em }
+h2 { font-size: 1.5em; margin-bottom: 1em }
+p { margin: 0 0 .5em; text-indent: 2em; text-align: justify; hanging-punctuation: allow-end }
+a { color: inherit; text-underline-offset: .25em; text-decoration-color: var(--muted); text-decoration-thickness: 1px }
+a:hover { text-decoration-color: currentColor }
+:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer }
+
+.bar {
+  position: fixed; z-index: 2; left: 0; right: var(--pane); height: 48px;
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0 max(40px, calc((100vw - var(--pane) - var(--w)) / 2));
+  background: var(--bg); color: var(--muted); font: 13px/1 var(--sans);
+  transition: background-color .2s var(--ease);
+}
+.bar { font-variant-numeric: tabular-nums }
+header.bar { top: 0 } footer.bar { bottom: 0 }
+
+/* Keys sit in the sentence like words, and they work. */
+.k {
+  display: inline-block; min-width: 1.7em; padding: 0 .45em; margin: 0 .1em;
+  font: 500 .78em/1.55 var(--mono); text-indent: 0; text-align: center; vertical-align: .08em;
+  background: var(--card); border-radius: 5px; box-shadow: inset 0 0 0 1px var(--faint), 0 1.5px 0 var(--faint);
+  transition: transform .08s var(--ease), box-shadow .08s var(--ease), background-color .15s var(--ease);
+}
+.k:hover { background: var(--faint) }
+.k:active, .k.down { transform: translateY(1.5px); box-shadow: inset 0 0 0 1px var(--faint) }
+
+.opening { padding-top: max(96px, 17vh) }
+.opening h1 { margin-bottom: .75em }
+.narrow { display: none }
+.act { display: flex; align-items: center; gap: 24px; margin: 32px 0 64px; font: 16px/1 var(--sans) }
+.primary { height: 44px; padding: 0 20px; border-radius: 9px; background: var(--fg); color: var(--bg); transition: opacity .15s var(--ease) }
+.primary:hover { opacity: .86 }
+
+figure { margin: 1.6em 0; position: relative }
+figure img, figure video { display: block; width: 100%; height: auto; border-radius: 10px; box-shadow: 0 0 0 1px var(--faint) }
+.play { position: absolute; left: 16px; bottom: 16px; font-family: var(--sans); background: var(--bg) }
+
+.wipe { overflow: hidden; border-radius: 10px; box-shadow: 0 0 0 1px var(--faint); touch-action: pan-y }
+.wipe img { box-shadow: none; border-radius: 0 }
+.wipe .over { position: absolute; inset: 0; clip-path: inset(0 calc(100% - var(--x)) 0 0) }
+.wipe i { position: absolute; top: 0; bottom: 0; left: var(--x); width: 2px; margin-left: -1px; background: #2493ee; pointer-events: none }
+.wipe i::after { content: ""; position: absolute; top: 50%; left: 50%; width: 12px; height: 40px; margin: -20px 0 0 -6px; border-radius: 6px; background: #2493ee }
+.wipe input { position: absolute; z-index: 1; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize }
+.wipe:has(input:focus-visible) { outline: 2px solid var(--blue); outline-offset: 2px }
+
+.specimen { font-size: 2.6em; line-height: 1.45; text-indent: 0; text-align: left; margin: 0 0 .55em }
+.faces { text-indent: 0; display: flex; flex-wrap: wrap; gap: 4px 28px; margin-bottom: 1.4em }
+.faces button { color: var(--muted); padding: 4px 0; border-bottom: 2px solid transparent; transition: color .15s var(--ease) }
+.faces button:hover { color: var(--fg) }
+.faces [aria-pressed="true"] { color: var(--fg); border-color: currentColor }
+
+blockquote { margin: 1.6em 0; padding: 0 0 0 1.4em; border-left: 2px solid var(--faint) }
+.s { cursor: pointer; border-radius: 3px; padding: .12em 0; -webkit-box-decoration-break: clone; box-decoration-break: clone; transition: background-color .12s var(--ease) }
+.s.sel { background: var(--sel) }
+.s[data-c] { text-underline-offset: .3em; text-decoration-color: var(--c); text-decoration-thickness: 2px }
+.s[data-c="1"] { --c: #f5b43c } .s[data-c="2"] { --c: #35b979 } .s[data-c="3"] { --c: #2493ee } .s[data-c="4"] { --c: #a972f0 }
+.s[data-s="0"]:not(.sel) { background: color-mix(in srgb, var(--c) 30%, transparent) }
+.s[data-s="1"] { text-decoration-line: underline; text-decoration-style: wavy; text-decoration-thickness: 1.5px }
+.s[data-s="2"] { text-decoration-line: underline }
+.ref { font: .62em/1 var(--sans); vertical-align: .75em; color: var(--muted); padding: .5em .3em; margin: -.5em -.1em; text-indent: 0 }
+.ref:hover { color: var(--blue) }
+
+.cmd { display: flex; align-items: center; gap: 16px; margin: 1em 0 1.2em; padding: 4px 4px 4px 18px; border-radius: 10px; background: var(--card); font: 15px/1.5 var(--mono) }
+.cmd code { flex: 1; overflow-x: auto; white-space: nowrap; font: inherit; padding: 10px 0 }
+.cmd button { flex: none; height: 40px; padding: 0 14px; border-radius: 7px; font: 14px/1 var(--sans); color: var(--muted) }
+.cmd button:hover { background: var(--faint); color: var(--fg) }
+.colophon { margin-top: 3em; font-size: .7em; color: var(--muted); text-indent: 0 }
+
+/* The other pane. It stays a terminal whatever the page looks like. */
+#term {
+  position: fixed; inset: 0 0 0 auto; width: var(--pane); overflow: hidden;
+  background: #101112; color: #9da1a8; font: 13px/1.6 var(--mono);
+  padding: 24px 28px; display: flex; flex-direction: column; justify-content: flex-end;
+}
+#log { flex: none; white-space: pre; min-height: 100% }
+#log.full { min-height: 0 }
+#log b { color: #35b979; font-weight: 600 } #log em { font-style: normal; color: #e6e7ea } #log .p { color: #6db4f2 }
+#log .cur { display: inline-block; width: .6em; height: 1.15em; vertical-align: -.2em; background: #9da1a8 }
+
+.card { background: var(--card); color: var(--fg); border: 0; border-radius: 12px; box-shadow: 0 12px 40px rgba(0, 0, 0, .18), 0 0 0 1px var(--faint); font: 15px/1.6 var(--sans) }
+#toast { position: fixed; z-index: 5; left: calc((100vw - var(--pane)) / 2); top: 50%; padding: 8px 20px; border-radius: 10px; background: var(--card); color: var(--muted); font: 500 15px/1.5 var(--sans); box-shadow: 0 8px 28px rgba(0, 0, 0, .14); transform: translate(-50%, -50%); opacity: 0; pointer-events: none; transition: opacity .15s var(--ease) }
+#toast.on { opacity: 1 }
+#pill, #note { position: absolute; z-index: 4 }
+#pill { display: flex; align-items: center; gap: 4px; padding: 4px 8px }
+#pill[hidden], #note[hidden] { display: none }
+#pill button { width: 32px; height: 32px; border-radius: 7px; display: grid; place-items: center; font: 500 15px/1 var(--sans) }
+#pill button:hover { background: var(--faint) }
+#pill .dot::before { content: ""; width: 13px; height: 13px; border-radius: 50%; background: var(--c) }
+#pill .dot[aria-pressed="true"]::before { box-shadow: 0 0 0 2px var(--card), 0 0 0 3.5px var(--c) }
+#pill hr { width: 1px; height: 16px; border: 0; margin: 0 4px; background: var(--faint) }
+#pill .st span { padding: 0 3px; text-decoration: 2px var(--c); text-underline-offset: 3px }
+#note { max-width: 340px; padding: 12px 18px }
+
+dialog { outline: 0; padding: 0; margin: 12vh auto auto; color: var(--fg) }
+dialog::backdrop { background: transparent }
+#find { width: min(620px, 100vw - 32px); margin-left: max(16px, calc((100vw - var(--pane) - 620px) / 2)); padding: 8px }
+.q { display: flex; align-items: center; padding: 4px 14px }
+.q input { flex: 1; min-width: 0; font: 500 16px/2.4 var(--sans); color: inherit; background: none; border: 0; outline: 0 }
+#count { color: var(--muted); font-variant-numeric: tabular-nums }
+#hits { max-height: 46vh; overflow: auto }
+#hits small { display: block; font-size: 12.5px; color: var(--muted); padding: 8px 14px 2px }
+#hits button { display: block; width: 100%; padding: 5px 14px; border-radius: 7px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+#hits button[aria-selected="true"], #hits button:hover { background: var(--faint) }
+mark { background: var(--sel); color: inherit; border-radius: 3px }
+::highlight(found) { background-color: var(--sel) }
+::highlight(here) { background-color: rgba(36, 147, 238, .55) }
+#help { width: min(600px, 100vw - 32px); margin-left: max(16px, calc((100vw - var(--pane) - 600px) / 2)); padding: 24px 32px 28px }
+#help strong { font: 600 19px/1.8 var(--sans); display: block }
+#help p { text-indent: 0; margin: 0; color: var(--muted) }
+#help dl { columns: 2; column-gap: 32px; margin: 20px 0 0 }
+#help dl div { display: flex; break-inside: avoid; line-height: 1.9 }
+#help dt { flex: 0 0 84px; font-weight: 500 } #help dd { margin: 0; color: var(--muted) }
+
+#shell { position: fixed; inset: 0; z-index: 9; padding: 24px 28px; background: #101112; color: #e6e7ea; font: 15px/1.8 var(--mono) }
+#shell span { color: #8b8f96 } #shell .p { color: #6db4f2 }
+
+@media (max-width: 1180px) { :root { --size: 19px } h1 { font-size: 2.5em } }
+@media (max-width: 960px) {
+  :root { --size: 18px }
+  body { --pane: 0px }
+  #book { width: min(34em, 100% - 40px); padding-bottom: 180px }
+  .bar { padding: 0 max(20px, calc((100vw - var(--w)) / 2)) }
+  p { text-align: start }
+  footer.bar { bottom: 72px; height: 32px }
+  .wide { display: none } .narrow { display: block }
+  h1 { font-size: 2.2em } .specimen { font-size: 1.9em } section { padding-top: 5em }
+  .opening { padding-top: 88px }
+  #term { inset: auto 0 0 0; width: auto; height: 72px; padding: 14px 20px; font-size: 12px }
+  #toast { left: 50% }
+  .done p:first-of-type { text-align: left }
+  #help { padding: 20px } #help dl { columns: 1 }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important } }

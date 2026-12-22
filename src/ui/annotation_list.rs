@@ -305,7 +305,7 @@ impl AnnotationListState {
 
             let excerpt_single: String = ann.text.split_whitespace().collect::<Vec<_>>().join(" ");
             let excerpt_display = if ann.stale {
-                format!("{excerpt_single} [stale]")
+                format!("{excerpt_single} {}", text("[stale]", "（原文已变）"))
             } else {
                 excerpt_single
             };

@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>epubview，终端里的 EPUB 阅读器</title>
+<meta name="description" content="编译的时候，读两页书。epubview 是终端里的 EPUB 阅读器，字是排过版的，快捷键在这个网页上也能用。">
+<meta property="og:title" content="编译的时候，读两页书">
+<meta property="og:description" content="epubview，终端里的 EPUB 阅读器">
+<meta property="og:image" content="https://umupa.github.io/epubview/assets/themes.png">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231c1c1d'/%3E%3Cpath d='M9 10h14M9 16h14M9 22h8' stroke='%23d0d3d8' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar" aria-hidden="true"><span id="where">epubview</span></header>
+
+<main id="book">
+  <section data-title="epubview" class="opening">
+    <h1>编译的时候，<br>读两页书</h1>
+    <p>epubview 是终端里的 EPUB 阅读器。书开在旁边那个窗格里，不用切走，也不用摸手机。</p>
+    <p class="wide">右边假装正在安装它。你往下读，它就往下装。</p>
+    <p class="narrow">屏幕底下假装正在安装它。你往下读，它就往下装。</p>
+    <p>这一页照着 epubview 的样子排，它的快捷键在这里也管用。按 <button class="k" data-key="c">c</button> 换个底色，按 <button class="k" data-key="T">T</button> 换一副字，按 <button class="k" data-key="v">v</button> 选一句话。忘了就按 <button class="k" data-key="?">?</button>。</p>
+    <div class="act">
+      <button class="primary" data-copy>复制安装命令</button>
+      <a href="https://github.com/Umupa/epubview">GitHub</a>
+    </div>
+    <figure class="film">
+      <video id="film" src="assets/demo.mp4" poster="assets/poster.webp" width="1152" height="810" muted playsinline loop preload="metadata" aria-label="录屏：打开《野草》，翻页、划线、换字体、换底色、搜索、看注释"></video>
+      <button class="k play" id="play" hidden>播放</button>
+    </figure>
+  </section>
+
+  <section data-title="字要像书里的字">
+    <h2>字要像书里的字</h2>
+    <p>终端是一张格子纸。汉字占两格，标点也占两格，偶尔看看日志没问题，读一本书就累眼睛。</p>
+    <p>在 Ghostty、Kitty 这类能显示图像的终端里，epubview 不走格子。它把整页排好再画上去：行高一点八，每行正好是整数个汉字，左右两边都齐，注释号缩成右上角的小字。</p>
+    <figure class="wipe" id="wipe" style="--x:50%">
+      <img src="assets/cmp_gfx.webp" width="1215" height="855" alt="图形模式下的《秋夜》：苹方字体，行距宽松，两端对齐">
+      <img class="over" src="assets/cmp_text.webp" width="1215" height="855" alt="文字模式下的《秋夜》：每个字占两个格子">
+      <input type="range" min="0" max="100" value="50" aria-label="左右拖动，对比文字模式和图形模式">
+      <i></i>
+    </figure>
+    <p>左边是格子，右边是排过的，拖中间那条线看看。终端不支持图像也不要紧，它会自己退回格子，书照样能读。</p>
+  </section>
+
+  <section data-title="挑一副顺眼的字">
+    <h2>挑一副顺眼的字</h2>
+    <p class="specimen" id="specimen">一株是枣树，<br>还有一株也是枣树。</p>
+    <p class="faces" id="faces"></p>
+    <p>点哪个，这一整页就换成哪个。在 epubview 里也一样，按 <button class="k" data-key="T">T</button>，每副字都用自己的样子写名字。电脑上没有的，按回车就去下载。都是免费的开源字体，只放在 epubview 自己的目录里，不往系统里装。</p>
+    <figure><img src="assets/themes.png" width="1215" height="855" loading="lazy" alt="同一页《秋夜》纵向分成四条，分别是白、羊皮纸、绿、深色"></figure>
+    <p>底色有四种。默认跟着终端走，终端亮它就亮，退出以后原样还回去。</p>
+  </section>
+
+  <section data-title="划下来的句子" class="mark">
+    <h2>划下来的句子</h2>
+    <p>读到喜欢的，按 <button class="k" data-key="v">v</button> 选中一句，<button class="k" data-key="j">j</button> 往下挪，<button class="k" data-key="1">1</button> 到 <button class="k" data-key="4">4</button> 上色，<button class="k" data-key="s">s</button> 换成波浪线或直线。下面这段是鲁迅的《好的故事》，可以在上面试，用鼠标点也行。</p>
+    <blockquote id="passage">
+      <p>我在朦胧中，看见一个好的故事。</p>
+      <p>这故事很美丽，幽雅，有趣。许多美的人和美的事，错综起来像一天云锦，而且万颗奔星似的飞动着，同时又展开去，以至于无穷。</p>
+      <p>现在我所见的故事也如此。水中的青天的底子，一切事物统在上面交错，织成一篇，永是生动，永是展开，我看不见这一篇的结束。</p>
+    </blockquote>
+    <p>划错了按 <button class="k" data-key="d">d</button> 删，删错了按 <button class="k" data-key="u">u</button> 找回来。每一句都能写想法，最后可以整本导出成 Markdown。</p>
+  </section>
+
+  <section data-title="走远了，回得来">
+    <h2>走远了，回得来</h2>
+    <p>按 <button class="k" data-key="/">/</button> 搜全书，边打字边出结果。这个网页也能搜，试试“枣树”。</p>
+    <p>注释就在原地打开<button class="ref" data-note="像这样。看完按 Esc，或者点别处，你还在刚才那一行。">(1)</button>，不会把你带到书的最后一页去。点了链接、跳了目录，按 <button class="k" data-key="o">o</button> 就回到刚才读的地方。</p>
+  </section>
+
+  <section data-title="一些小事">
+    <h2>一些小事</h2>
+    <p>开着中文输入法也没关系，全角的问号、逗号、冒号都当快捷键认。</p>
+    <p>同一个文件夹里的其他书，按 B 就能换过去，读到哪一页它都记得。</p>
+    <p>写想法写到一半按了 Esc，字还在，它会先存下来。</p>
+    <p>读完最后一页，它会说一声读完了。按 <button class="k" data-key="q">q</button> 合上书，它在终端里留一行字，告诉你读到了百分之几，下次接着读。</p>
+  </section>
+
+  <section data-title="装好了" class="done">
+    <h2>装好了</h2>
+    <p>这一页你读了<span id="spent">一会儿</span>，安装也该跑完了。真要装，用这一行：</p>
+    <pre class="cmd"><code id="cmd">cargo install --git https://github.com/Umupa/epubview</code><button data-copy>复制</button></pre>
+    <p>需要先有 <a href="https://rustup.rs">Rust</a>。图形模式要 macOS，加上 Ghostty、Kitty 这类支持 Kitty 图形协议的终端。其他环境用文字模式。</p>
+    <p>手边没有 EPUB 的话，先拿这本《野草》去试：<a href="assets/yecao.epub" download="野草.epub">野草.epub</a>，六篇，读完大约一刻钟。</p>
+    <p class="colophon">《野草》1927 年初版，作者鲁迅，已进入公有领域。文字据维基文库所校 1948 年《鲁迅全集》录入，转为简体。网页上的字体是思源宋体、霞鹜文楷和朱雀仿宋的子集，都按 OFL 授权。源码在 <a href="https://github.com/Umupa/epubview">GitHub</a>。</p>
+  </section>
+</main>
+
+<footer class="bar"><span id="found"></span><span id="pct">0%</span></footer>
+
+<aside id="term" aria-label="模拟的安装过程，随阅读进度推进"><div id="log"></div></aside>
+
+<div id="toast" role="status"></div>
+<div id="pill" class="card" hidden></div>
+<div id="note" class="card" hidden></div>
+<dialog id="find" class="card"><div class="q"><input id="q" aria-label="搜索这一页" autocomplete="off" spellcheck="false"><span id="count"></span></div><div id="hits"></div></dialog>
+<dialog id="help" class="card"></dialog>
+<div id="shell" hidden></div>
+<script src="site.js"></script>
+</body>
+</html>

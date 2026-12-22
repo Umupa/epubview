@@ -1,145 +1,60 @@
 # epubview
 
-Minimalist, high-performance terminal EPUB reader written in Rust, available as both `epv` and `epubview`.
+终端里的 EPUB 阅读器。编译的时候，读两页书。
 
-## Features
+![打开《野草》，翻页、划线、换字体、换底色、搜索、看注释](docs/assets/demo.gif)
 
-- **Dual Rendering Engines**
-  - **Graphics mode (macOS)**: Native Core Text typography with subpixel positioning, font selection, two-column spreads, embedded image rendering, and Kitty graphics protocol output (POSIX shared memory, temp file, or direct transfer).
-  - **Text mode (cross-terminal)**: Fast diff-based cell renderer with synchronized updates (`?2026h/l`), OSC 10/11 palette adaptation, and automatic fallback on text-only terminals.
-- **Paged & Smooth Scroll Modes**: Instant switching (`m`) while preserving the exact reading anchor across layout changes and resizes.
-- **Typography & CJK Support**: Kinsoku line-breaking rules, full/half-width handling, configurable measure, line height, paragraph spacing, justification, and auto/single/double column spreads.
-- **Navigation & Annotations**: Whole-book search, jump history, footnotes that open in place, a bookshelf, mouse or keyboard selection, highlights in 4 colors and 3 styles, notes, automatic relocation across revised EPUBs, and Markdown export.
-- **Themes**: White, sepia, green and dark pages, matched to the terminal by default and restored on exit.
-- **Fast Startup & Low Latency**: Lazy chapter loading, background neighbor prefetching, cached layouts, and zero-allocation hot paths.
+## 安装
 
-## Installation
-
-Requires Rust (edition 2024). Installing builds and exposes both `epv` (short CLI) and `epubview` (full alias):
+需要先有 [Rust](https://rustup.rs)。
 
 ```sh
-cargo install --path .
+cargo install --git https://github.com/Umupa/epubview
 ```
-
-Or build release binaries directly:
 
 ```sh
-cargo build --release
-./target/release/epv <file.epub>
+epv 书.epub     # 打开一本书
+epv             # 接着读上次那本
 ```
 
-## Usage
+手边没有书，可以先下载这本[《野草》](https://github.com/Umupa/epubview/raw/main/docs/assets/yecao.epub)试试。
 
-Both `epv` and `epubview` accept identical arguments:
+macOS 上配合 Ghostty、Kitty 这类支持 Kitty 图形协议的终端，会用真正的字体排版。其他环境自动改用文字模式，功能一样，字体跟着终端走。
 
-```sh
-epv <file.epub>               # Open an EPUB file
-epv                           # Resume the last opened book
-epv --gfx <file.epub>         # Force Kitty graphics renderer
-epv --text <file.epub>        # Force pure text renderer
-epv --export <file.epub>      # Export book annotations as Markdown to stdout
-epv --probe                   # Probe terminal capabilities and palette
-epv --probe-gfx               # Probe Kitty graphics protocol support
-```
+## 字是排过的
 
-### CLI Options
+苹方 20 号，1.8 倍行高，每行正好是整数个汉字，两端对齐，注释号缩成上标。窗口够宽时自动分成左右两页。字号、行高、段距、页宽都能在设置里改。
 
-| Flag | Description |
-| --- | --- |
-| `--gfx` / `--text` | Force graphics or text rendering mode for this session |
-| `--font <family>` | Override font family in graphics mode |
-| `--line-height <float>` | Override line height multiplier in graphics mode |
-| `--transparent` | Use transparent background in graphics mode |
-| `--chapter <index>` | Open directly at a 0-based chapter index |
-| `--gfx-medium <shm\|temp\|direct>` | Select Kitty graphics transfer medium |
-| `--ambiguous-width <auto\|narrow\|wide>` | Control East Asian ambiguous character width in text mode |
-| `--export` | Print Markdown annotations for `<file.epub>` to stdout |
-| `--probe` / `--probe-gfx` | Inspect terminal and Kitty graphics capabilities |
-| `-h`, `--help` | Print concise usage summary |
+底色有白、羊皮纸、绿、深色四种，按 `c` 切换。默认跟着终端的明暗走，退出后原样还回去。
 
-## Keybindings
+![同一页《秋夜》的四种底色](docs/assets/themes.png)
 
-Press `?` in the app for the same list.
+## 换一副字
 
-### Moving
+按 `T`，每副字用自己的样子写名字。思源宋体、霞鹜文楷、霞鹜新致宋、朱雀仿宋，电脑上没有的按回车就能下载。它们都是免费的开源字体，只放在 epubview 自己的目录里，不往系统里装。
 
-| Key | Action |
-| --- | --- |
-| `Space`, `→`, `l`, `PgDn` / `←`, `h`, `b`, `PgUp` | Next / previous page |
-| `j` / `k` | Down / up one line when scrolling, one page otherwise |
-| `Ctrl+d` / `Ctrl+u` | Half a page when scrolling |
-| `{` / `}` | Previous / next chapter |
-| `g` / `G` | Chapter start / end |
-| `o` / `O` | Back / forward through jumps (`Backspace` also goes back) |
-| `:` | Go to a percentage |
+<img src="docs/assets/fonts.png" width="640" alt="字体列表">
 
-### Finding
+## 划线和想法
 
-| Key | Action |
-| --- | --- |
-| `/` | Search the whole book, results update as you type |
-| `n` / `N` | Next / previous match, `Esc` ends the search |
-| `Tab` | Contents (`[` `]` switches between contents and notes) |
-| `i` | Notes |
-| `B` | Books: recently read, then other EPUBs in the same folders |
-| `f` / `F`, `Enter` | Pick a link on the page and open it; note markers open in place |
+用鼠标拖，或者按 `v` 选中一句，`j` `k` 换一句，`J` `K` 多选或少选一句。`1` 到 `4` 上色，`s` 在马克笔、波浪线、直线之间换，`n` 写想法。删错了按 `u` 找回来。
 
-### Highlights and notes
+按 `i` 打开笔记列表，在里面按 `e` 导出成 Markdown。
 
-Select with the mouse, or press `v` to select the first sentence on the page.
+## 按键
 
-| Key | Action |
-| --- | --- |
-| `j` / `k` | Move to the next / previous sentence |
-| `J` / `K` | Grow / shrink by a sentence |
-| `h` / `l`, `H` / `L` | Move the end / start by a clause |
-| `p` | Take the whole paragraph |
-| `1`–`4` | Highlight in a color, `a` reuses the last one |
-| `s` | Switch between marker, wave and line |
-| `n` | Write a note (`Enter` or `Esc` saves, `Ctrl+c` discards) |
-| `y` | Copy |
-| `d` / `u` | Delete / undo |
+随时按 `?` 查看。界面有中文和英文，在设置里切换。
 
-The same keys work in the notes list, plus `e` to export Markdown.
+<img src="docs/assets/help.png" width="640" alt="帮助">
 
-### Look
+开着中文输入法时，`？` `，` `：` `、` 这些标点也当快捷键认，字母键需要切回英文。
 
-| Key | Action |
-| --- | --- |
-| `+` / `-` | Text size (graphics mode) |
-| `<` / `>` | Page width |
-| `T` | Fonts: installed ones, plus free ones to download |
-| `c` | Theme: Auto, White, Sepia, Green, Dark, Terminal |
-| `m` | Pages or scroll |
-| `,` | Settings |
-| `q` | Close what is open, then quit |
+## 你可能想知道
 
-## Fonts
+**读到哪了、划了什么，存在哪里？** 都在 `~/.local/state/epubview`，不联网，也不改动你的 EPUB 文件。只有在你点下载字体时才会访问网络。
 
-`T` lists the usable fonts, each shown in its own face. Source Han Serif, LXGW WenKai, LXGW Neo ZhiSong and Zhuque Fangsong are offered for download when missing. They are open licensed (OFL or IPA), fetched over HTTPS only when chosen, checked against a pinned SHA-256, and kept in `fonts/` inside the state directory; nothing is installed system-wide.
+**书换了新版本，划线还在吗？** 会按内容重新找位置。实在找不到的会留在笔记列表里，变成灰色。
 
-## Language
+**怎么在命令行导出笔记？** `epv --export 书.epub > 笔记.md`
 
-The interface is in Chinese or English. It follows the system and can be changed in Settings. Punctuation shortcuts also work while a Chinese input method is active, for example `？` for help. Letter shortcuts need the input method in English mode.
-
-## Page Defaults
-
-The default page follows WeRead's reader: PingFang at 20, line height 1.8, a measure of whole characters, justified text, and its white and dark page colors. Settings from version 1 are moved to these defaults once; the old file stays next to it as `settings.v1.json`.
-
-## State & Environment Variables
-
-Reading progress, preferences, and annotations are stored under `~/.local/state/epubview` (or `$XDG_STATE_HOME/epubview`).
-
-| Variable | Description |
-| --- | --- |
-| `EPUBVIEW_STATE_DIR` | Override state directory (`state.json`, `settings.json`, `annotations/`) |
-| `EPUBVIEW_EXPORT_DIR` | Override directory used when exporting annotations in-app (defaults to `~/Downloads`) |
-| `EPUBVIEW_PERF_LOG` | Write per-frame and startup timing metrics to the given file path |
-
-## Development
-
-```sh
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo build --release
-```
+**终端认错了怎么办？** `--gfx` 强制图形模式，`--text` 强制文字模式，`epv --probe` 看它检测到了什么。
