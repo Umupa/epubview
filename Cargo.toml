@@ -1,0 +1,47 @@
+[package]
+name = "epubview"
+version = "0.1.0"
+edition = "2024"
+description = "Minimalist terminal EPUB reader"
+default-run = "epv"
+
+[lib]
+name = "epubview"
+path = "src/lib.rs"
+
+[[bin]]
+name = "epv"
+path = "src/bin/epv.rs"
+
+[[bin]]
+name = "epubview"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23"
+crossterm = "0.29"
+encoding_rs = "0.8"
+fast_image_resize = { version = "6.2", features = ["only_u8x4"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+html5ever = "0.40"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+libc = "0.2"
+markup5ever = "0.40"
+roxmltree = "0.21"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+unicode-linebreak = "0.1.5"
+unicode-normalization = "0.1"
+unicode-segmentation = "1.14"
+unicode-width = "0.2"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+tempfile = "3.27"
+vt100 = "0.18"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
