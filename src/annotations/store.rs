@@ -211,6 +211,24 @@ fn hash_epub_dir(dir: &Path, hasher: &mut Sha256) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
 fn hex_prefix_16(digest: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(16);
@@ -445,6 +463,7 @@ mod tests {
             end: TextPos { block: 0, byte: 6 },
             text: "Sample".into(),
             color: HighlightColor::Yellow,
+            style: Default::default(),
             note: "My note".into(),
             created: "2026-12-21T06:00:00Z".into(),
             updated: "2026-12-21T06:00:00Z".into(),

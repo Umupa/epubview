@@ -133,6 +133,27 @@ impl EpubBook {
         (current / total as f64).clamp(0.0, 1.0)
     }
 
+    /// Inverse of [`Self::book_progress`]: the chapter and fraction at a position in the book.
+    pub fn locate_progress(&self, fraction: f64) -> (usize, f64) {
+        let total = *self.byte_prefix.last().unwrap_or(&1).max(&1);
+        let target = fraction.clamp(0.0, 1.0) * total as f64;
+        let last = self.package.spine.len().saturating_sub(1);
+        let ch = (0..last)
+            .find(|&i| target < self.byte_prefix[i + 1] as f64)
+            .unwrap_or(last);
+        let size = self.package.spine[ch].uncompressed_size.max(1) as f64;
+        let frac = (target - self.byte_prefix[ch] as f64) / size;
+        (ch, frac.clamp(0.0, 1.0))
+    }
+
+    pub fn chapter_for_path(&self, path: &str) -> Option<usize> {
+        let spine = &self.package.spine;
+        spine
+            .iter()
+            .position(|s| s.path == path)
+            .or_else(|| spine.iter().position(|s| s.path.eq_ignore_ascii_case(path)))
+    }
+
     pub fn load_chapter(&mut self, chapter_idx: usize) -> io::Result<ChapterDoc> {
         let spine_item = self.package.spine.get(chapter_idx).ok_or_else(|| {
             io::Error::new(

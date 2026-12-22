@@ -4,6 +4,7 @@ pub mod backend;
 pub mod chrome;
 #[cfg(target_os = "macos")]
 pub mod coretext;
+pub mod font_store;
 pub mod fonts;
 pub mod protocol;
 

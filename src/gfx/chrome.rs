@@ -1,19 +1,22 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ptr;
 
-use crate::annotations::{Annotation, HighlightColor};
+use crate::annotations::{Annotation, HighlightColor, HighlightStyle};
 use crate::gfx::coretext::PxRect;
+use crate::i18n::{is_chinese, tr};
 use crate::settings::{MAX_CONTENT_WIDTH, MIN_CONTENT_WIDTH, Settings};
 use crate::term::palette::{Color, Palette};
 use crate::term::probe::Rgb;
 use crate::toc_ui::TocLayoutMode;
-use crate::ui::help::HelpState;
+use crate::ui::annotation_list::no_notes_text;
+use crate::ui::help::{HelpSheet, INTRO_ROWS};
+use crate::ui::picker::{PickerKind, PickerRow, PickerView};
 use crate::ui::popover::{NoteEditor, PopoverHitAction};
 use crate::ui::settings_ui::{SettingItem, SettingsOverlayState, visible_setting_items};
 use crate::ui::{PanelTab, ToastAlign};
-use crate::viewport::ReadingMode;
 
 type CFTypeRef = *const c_void;
 type CFAllocatorRef = *const c_void;
@@ -247,6 +250,36 @@ pub struct GfxSettingRowHit {
     pub item_idx: usize,
 }
 
+const PILL_H: f64 = 38.0;
+const PILL_PAD_X: f64 = 12.0;
+const PILL_STEP: f64 = 28.0;
+const PILL_SEP: f64 = 13.0;
+const NOTE_LINE_H: f64 = 22.0;
+const PICKER_ROW_H: f64 = 30.0;
+
+/// Where floating cards may go.
+#[derive(Clone, Copy)]
+struct FloatArea {
+    full_w: f64,
+    full_h: f64,
+    header_h: f64,
+    footer_h: f64,
+    min_x: f64,
+}
+
+struct HelpLayout {
+    rect: PxRect,
+    rows: usize,
+    row_h: f64,
+    pad_y: f64,
+    sheet: HelpSheet,
+}
+
+struct PickerLayout {
+    rect: PxRect,
+    list_top: f64,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct GfxUiHitMap {
     pub panel_rect: Option<PxRect>,
@@ -260,6 +293,9 @@ pub struct GfxUiHitMap {
     pub popover_outer: Option<PxRect>,
     pub popover_items: Vec<(PxRect, PopoverHitAction)>,
     pub note_markers: Vec<(PxRect, String)>,
+    pub picker_rect: Option<PxRect>,
+    pub picker_rows: Vec<(PxRect, usize)>,
+    pub caret_px: Option<(f64, f64)>,
 }
 
 impl GfxUiHitMap {
@@ -275,6 +311,9 @@ impl GfxUiHitMap {
         self.popover_outer = None;
         self.popover_items.clear();
         self.note_markers.clear();
+        self.picker_rect = None;
+        self.picker_rows.clear();
+        self.caret_px = None;
     }
 
     pub fn hit_test_popover(&self, x: f64, y: f64) -> Option<PopoverHitAction> {
@@ -320,7 +359,6 @@ pub struct GfxAnnEntry {
     pub note: String,
     pub stale: bool,
     pub is_cursor: bool,
-    pub confirm_delete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -339,8 +377,9 @@ pub struct GfxPanelSnapshot {
 #[derive(Debug, Clone)]
 pub enum GfxPopoverSnapshot {
     None,
-    Selection { show_copy: bool },
+    Selection { color: HighlightColor },
     Highlight { ann: Annotation },
+    Footnote { text: String },
     NoteEditor(NoteEditor),
 }
 
@@ -353,12 +392,15 @@ pub struct GfxChromeState {
     pub notice_toast: Option<(String, ToastAlign)>,
     pub panel: Option<GfxPanelSnapshot>,
     pub help_open: bool,
-    pub reading_mode: ReadingMode,
+    pub help_scroll: usize,
+    pub help_intro: Vec<String>,
     pub settings_open: bool,
     pub settings_cursor: usize,
+    pub settings_confirm_reset: bool,
+    pub picker: Option<PickerView>,
     pub is_wide: bool,
     pub popover: GfxPopoverSnapshot,
-    pub mode_toast: Option<ReadingMode>,
+    pub mode_toast: Option<String>,
 }
 
 impl GfxChromeState {
@@ -366,6 +408,7 @@ impl GfxChromeState {
         self.too_small
             || self.help_open
             || self.settings_open
+            || self.picker.is_some()
             || !matches!(self.popover, GfxPopoverSnapshot::None)
             || self.mode_toast.is_some()
             || self
@@ -378,140 +421,84 @@ impl GfxChromeState {
         !self.too_small
             && !self.help_open
             && !self.settings_open
+            && self.picker.is_none()
             && self
                 .panel
                 .as_ref()
                 .is_some_and(|p| p.mode == TocLayoutMode::Overlay)
     }
 
-    pub fn chrome_signature(&self, settings: &Settings) -> u64 {
-        let mut h = 0xcbf29ce484222325u64;
-        fn mix(h: &mut u64, bytes: &[u8]) {
-            for &b in bytes {
-                *h ^= b as u64;
-                *h = h.wrapping_mul(0x100000001b3);
-            }
-        }
-        mix(
-            &mut h,
-            &[
-                u8::from(self.too_small),
-                u8::from(self.chrome_faded),
-                u8::from(self.help_open),
-                u8::from(self.settings_open),
-                self.settings_cursor as u8,
-                u8::from(self.is_wide),
-                match self.reading_mode {
-                    ReadingMode::Paged => 0,
-                    ReadingMode::Scroll => 1,
-                },
-            ],
-        );
-        if let Some(t) = &self.header_title {
-            mix(&mut h, t.as_bytes());
-        }
-        mix(&mut h, b"|");
-        mix(&mut h, self.footer_right.as_bytes());
+    /// Everything that changes how the panel or notice of a narrow window looks.
+    pub fn full_overlay_signature(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.too_small.hash(&mut h);
+        self.chrome_faded.hash(&mut h);
         if let Some((txt, align)) = &self.notice_toast {
-            mix(
-                &mut h,
-                &[match align {
-                    ToastAlign::Left => 1,
-                    ToastAlign::Right => 2,
-                }],
-            );
-            mix(&mut h, txt.as_bytes());
-        }
-        if let Some(m) = self.mode_toast {
-            mix(
-                &mut h,
-                &[
-                    0xAA,
-                    match m {
-                        ReadingMode::Paged => 1,
-                        ReadingMode::Scroll => 2,
-                    },
-                ],
-            );
-        }
-        if self.settings_open {
-            mix(&mut h, settings.gfx_font.as_bytes());
-            mix(&mut h, &settings.gfx_font_size.to_le_bytes());
-            mix(
-                &mut h,
-                &[
-                    settings.gfx_line_height_tenths,
-                    settings.paragraph_spacing,
-                    u8::from(settings.first_line_indent),
-                    u8::from(settings.justify),
-                    u8::from(settings.show_chapter_title),
-                    u8::from(settings.auto_copy_on_select),
-                    settings.render_mode as u8,
-                    settings.columns as u8,
-                ],
-            );
-            mix(&mut h, &settings.content_width.to_le_bytes());
+            txt.hash(&mut h);
+            (*align == ToastAlign::Left).hash(&mut h);
         }
         if let Some(p) = &self.panel {
-            mix(
-                &mut h,
-                &[
-                    0xBB,
-                    match p.mode {
-                        TocLayoutMode::Sidebar => 1,
-                        TocLayoutMode::Overlay => 2,
-                    },
-                    match p.active_tab {
-                        PanelTab::Toc => 1,
-                        PanelTab::Annotations => 2,
-                    },
-                    u8::from(p.focused),
-                ],
-            );
-            mix(&mut h, &p.ann_count.to_le_bytes());
-            mix(&mut h, &p.toc_scroll.to_le_bytes());
-            mix(&mut h, &p.ann_scroll.to_le_bytes());
-            for e in &p.toc_entries {
-                mix(&mut h, &e.node_idx.to_le_bytes());
-                mix(
-                    &mut h,
-                    &[
-                        u8::from(e.expanded),
-                        u8::from(e.is_active),
-                        u8::from(e.is_cursor),
-                    ],
-                );
-            }
-            for a in &p.ann_entries {
-                mix(&mut h, &a.ann_idx.to_le_bytes());
-                mix(
-                    &mut h,
-                    &[
-                        a.color.index() as u8,
-                        u8::from(a.is_cursor),
-                        u8::from(a.confirm_delete),
-                    ],
-                );
-                mix(&mut h, a.note.as_bytes());
+            p.hash_into(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Everything that changes how the floating card looks, except its anchor.
+    pub fn floating_signature(&self, settings: &Settings) -> u64 {
+        let mut h = DefaultHasher::new();
+        is_chinese().hash(&mut h);
+        self.help_open.hash(&mut h);
+        self.help_intro.hash(&mut h);
+        self.help_scroll.hash(&mut h);
+        self.is_wide.hash(&mut h);
+        self.picker.hash(&mut h);
+        self.mode_toast.hash(&mut h);
+        if self.settings_open {
+            self.settings_cursor.hash(&mut h);
+            self.settings_confirm_reset.hash(&mut h);
+            for &item in visible_setting_items(true) {
+                SettingsOverlayState::format_item_value(item, settings).hash(&mut h);
+                SettingsOverlayState::item_toggle_state(item, settings).hash(&mut h);
             }
         }
         match &self.popover {
-            GfxPopoverSnapshot::None => mix(&mut h, &[0xCC, 0]),
-            GfxPopoverSnapshot::Selection { show_copy } => {
-                mix(&mut h, &[0xCC, 1, u8::from(*show_copy)]);
-            }
+            GfxPopoverSnapshot::None => 0u8.hash(&mut h),
+            GfxPopoverSnapshot::Selection { color } => (1u8, color.index()).hash(&mut h),
             GfxPopoverSnapshot::Highlight { ann } => {
-                mix(&mut h, &[0xCC, 2, ann.color.index() as u8]);
-                mix(&mut h, ann.id.as_bytes());
-                mix(&mut h, ann.note.as_bytes());
+                (2u8, ann.color.index(), ann.style as u8).hash(&mut h);
+                ann.id.hash(&mut h);
+                ann.note.hash(&mut h);
             }
             GfxPopoverSnapshot::NoteEditor(ed) => {
-                mix(&mut h, &[0xCC, 3]);
-                mix(&mut h, ed.text.as_bytes());
-                mix(&mut h, &ed.cursor_byte.to_le_bytes());
+                (3u8, ed.cursor_byte).hash(&mut h);
+                ed.text.hash(&mut h);
             }
+            GfxPopoverSnapshot::Footnote { text } => (4u8, text).hash(&mut h),
         }
-        h
+        h.finish()
+    }
+}
+
+impl GfxPanelSnapshot {
+    pub fn hash_into<H: Hasher>(&self, h: &mut H) {
+        is_chinese().hash(h);
+        (self.mode == TocLayoutMode::Sidebar).hash(h);
+        (self.active_tab == PanelTab::Toc).hash(h);
+        (
+            self.focused,
+            self.ann_count,
+            self.toc_scroll,
+            self.ann_scroll,
+        )
+            .hash(h);
+        for e in &self.toc_entries {
+            (e.node_idx, e.expanded, e.is_active, e.is_cursor).hash(h);
+        }
+        for a in &self.ann_entries {
+            (a.ann_idx, a.color.index(), a.is_cursor, a.stale).hash(h);
+            a.excerpt.hash(h);
+            a.note.hash(h);
+        }
     }
 }
 
@@ -563,15 +550,14 @@ pub struct ChromeRenderer {
     font_ui_descent: f64,
     font_ui_med: CTFontRef,
     font_ui_med_ascent: f64,
+    font_title: CTFontRef,
     font_small: CTFontRef,
     font_small_ascent: f64,
-    font_key: CTFontRef,
-    font_key_ascent: f64,
     col_fg: CGColorRef,
     col_muted: CGColorRef,
     col_faint: CGColorRef,
     col_shadow: CGColorRef,
-    attrs_cache: [(CTFontRef, CGColorRef, CFDictionaryRef); 12],
+    attrs_cache: [(CTFontRef, CGColorRef, CFDictionaryRef); 11],
     shadow_cache: RefCell<HashMap<ShadowCacheKey, CachedShadowCard>>,
     line_cache: RefCell<HashMap<(usize, usize), ChromeLineMap>>,
     line_cache_total: std::cell::Cell<usize>,
@@ -619,11 +605,9 @@ impl ChromeRenderer {
             let font_ui_med = make_font("PingFangSC-Medium", 13.0 * scale);
             let font_ui_med_ascent = CTFontGetAscent(font_ui_med);
 
+            let font_title = make_font("PingFangSC-Semibold", 17.0 * scale);
             let font_small = make_font("PingFangSC-Regular", 11.5 * scale);
             let font_small_ascent = CTFontGetAscent(font_small);
-
-            let font_key = make_font("Menlo-Regular", 12.0 * scale);
-            let font_key_ascent = CTFontGetAscent(font_key);
 
             let col_fg = CGColorCreateGenericRGB(
                 fg.r as f64 / 255.0,
@@ -678,7 +662,6 @@ impl ChromeRenderer {
                     col_faint,
                     make_chrome_dict(font_small, col_faint),
                 ),
-                (font_key, col_fg, make_chrome_dict(font_key, col_fg)),
             ];
 
             Self {
@@ -700,10 +683,9 @@ impl ChromeRenderer {
                 font_ui_descent,
                 font_ui_med,
                 font_ui_med_ascent,
+                font_title,
                 font_small,
                 font_small_ascent,
-                font_key,
-                font_key_ascent,
                 col_fg,
                 col_muted,
                 col_faint,
@@ -761,63 +743,31 @@ impl ChromeRenderer {
             None => union_rect = Some(r),
         };
 
-        if !chrome.help_open && !chrome.settings_open {
+        let area = FloatArea {
+            full_w,
+            full_h,
+            header_h,
+            footer_h,
+            min_x: sidebar_w,
+        };
+        if let Some(view) = &chrome.picker {
+            expand(self.picker_layout(view, area).rect);
+        } else if !chrome.help_open && !chrome.settings_open {
             match &chrome.popover {
                 GfxPopoverSnapshot::None => {}
-                GfxPopoverSnapshot::Selection { show_copy } => {
+                GfxPopoverSnapshot::Selection { .. } => {
                     if let Some(anchor) = selection_anchor_px {
-                        let pill_h = 36.0 * s;
-                        let pad_x = 14.0 * s;
-                        let dot_step = 26.0 * s;
-                        let sep_w = 14.0 * s;
-                        let icon_step = 28.0 * s;
-                        let icons = if *show_copy { 2 } else { 1 };
-                        let pill_w =
-                            pad_x * 2.0 + 4.0 * dot_step + sep_w + icons as f64 * icon_step
-                                - 4.0 * s;
-                        expand(place_floating_rect(
-                            anchor,
-                            pill_w,
-                            pill_h,
-                            full_w,
-                            full_h,
-                            header_h,
-                            footer_h,
-                            sidebar_w,
-                            5.5 * s,
-                            12.0 * s,
-                        ));
+                        expand(self.pill_layout(anchor, None, area).0);
                     }
                 }
                 GfxPopoverSnapshot::Highlight { ann } => {
                     if let Some(anchor) = active_hl_anchor_px {
-                        let bar_h = 36.0 * s;
-                        let pad_x = 14.0 * s;
-                        let dot_step = 26.0 * s;
-                        let sep_w = 14.0 * s;
-                        let icon_step = 28.0 * s;
-                        let base_w =
-                            pad_x * 2.0 + 4.0 * dot_step + sep_w + 2.0 * icon_step - 4.0 * s;
-                        let note_trimmed = ann.note.trim();
-                        let max_card_w = (320.0 * s).min(full_w - sidebar_w - 24.0 * s).max(base_w);
-                        let (card_w, card_h) = if note_trimmed.is_empty() {
-                            (base_w, bar_h)
-                        } else {
-                            let note_line_h = 20.0 * s;
-                            (max_card_w, bar_h + 6.0 * s + 3.0 * note_line_h + 12.0 * s)
-                        };
-                        expand(place_floating_rect(
-                            anchor,
-                            card_w,
-                            card_h,
-                            full_w,
-                            full_h,
-                            header_h,
-                            footer_h,
-                            sidebar_w,
-                            5.5 * s,
-                            12.0 * s,
-                        ));
+                        expand(self.pill_layout(anchor, Some(ann.note.trim()), area).0);
+                    }
+                }
+                GfxPopoverSnapshot::Footnote { text } => {
+                    if let Some(anchor) = selection_anchor_px {
+                        expand(self.footnote_layout(anchor, text, area).0);
                     }
                 }
                 GfxPopoverSnapshot::NoteEditor(_) => {
@@ -837,7 +787,7 @@ impl ChromeRenderer {
                 }
             }
             if chrome.mode_toast.is_some() {
-                let pill_w = 120.0 * s;
+                let pill_w = 160.0 * s;
                 let pill_h = 38.0 * s;
                 let avail_w = (full_w - sidebar_w).max(pill_w);
                 let left = sidebar_w + (avail_w - pill_w) * 0.5;
@@ -852,46 +802,10 @@ impl ChromeRenderer {
         }
 
         if chrome.settings_open {
-            let items = visible_setting_items(true);
-            let row_h = 28.0 * s;
-            let pad_y = 16.0 * s;
-            let spacer_h = 10.0 * s;
-            let card_w = (284.0 * s).min(full_w - 24.0 * s).max(200.0 * s);
-            let card_h =
-                (pad_y * 2.0 + items.len() as f64 * row_h + spacer_h).min(full_h - 24.0 * s);
-            let left = if chrome.is_wide {
-                (full_w - card_w - 24.0 * s).max(12.0 * s)
-            } else {
-                (full_w - card_w) * 0.5
-            };
-            let top = (full_h - card_h) * 0.5;
-            expand(PxRect {
-                left,
-                top,
-                right: left + card_w,
-                bottom: top + card_h,
-            });
+            expand(self.settings_layout(full_w, full_h, chrome.is_wide).0);
         }
-
         if chrome.help_open {
-            let two_col = full_w >= 340.0 * s;
-            let card_w = if two_col {
-                (336.0 * s).min(full_w - 24.0 * s)
-            } else {
-                (184.0 * s).min(full_w - 24.0 * s)
-            };
-            let row_h = 28.0 * s;
-            let pad_y = 18.0 * s;
-            let rows_count = if two_col { 4 } else { 8 };
-            let card_h = (pad_y * 2.0 + rows_count as f64 * row_h).min(full_h - 16.0 * s);
-            let left = (full_w - card_w) * 0.5;
-            let top = (full_h - card_h) * 0.5;
-            expand(PxRect {
-                left,
-                top,
-                right: left + card_w,
-                bottom: top + card_h,
-            });
+            expand(self.help_layout(full_w, full_h).rect);
         }
 
         union_rect.map(|r| PxRect {
@@ -923,49 +837,56 @@ impl ChromeRenderer {
             .map(|p| p.sidebar_width_px)
             .unwrap_or(0.0);
 
+        let area = FloatArea {
+            full_w,
+            full_h,
+            header_h,
+            footer_h,
+            min_x: sidebar_w,
+        };
         unsafe {
+            if let Some(view) = &chrome.picker {
+                self.draw_picker(ctx, view, area, hits);
+                return;
+            }
             if !chrome.help_open && !chrome.settings_open {
                 match &chrome.popover {
                     GfxPopoverSnapshot::None => {}
-                    GfxPopoverSnapshot::Selection { show_copy } => {
+                    GfxPopoverSnapshot::Selection { color } => {
                         if let Some(anchor) = selection_anchor_px {
-                            self.draw_selection_pill(
-                                ctx, full_w, full_h, header_h, footer_h, anchor, sidebar_w,
-                                *show_copy, hits,
-                            );
+                            self.draw_pill(ctx, anchor, area, None, *color, hits);
                         }
                     }
                     GfxPopoverSnapshot::Highlight { ann } => {
                         if let Some(anchor) = active_hl_anchor_px {
-                            self.draw_highlight_pill(
-                                ctx, full_w, full_h, header_h, footer_h, anchor, sidebar_w, ann,
-                                hits,
-                            );
+                            self.draw_pill(ctx, anchor, area, Some(ann), ann.color, hits);
+                        }
+                    }
+                    GfxPopoverSnapshot::Footnote { text } => {
+                        if let Some(anchor) = selection_anchor_px {
+                            self.draw_footnote(ctx, anchor, text, area, hits);
                         }
                     }
                     GfxPopoverSnapshot::NoteEditor(ed) => {
                         self.draw_note_editor(ctx, full_w, full_h, sidebar_w, ed, hits);
                     }
                 }
-                if let Some(mode) = chrome.mode_toast {
-                    self.draw_mode_toast(ctx, full_w, full_h, sidebar_w, mode);
+                if let Some(label) = &chrome.mode_toast {
+                    self.draw_label_toast(ctx, full_w, full_h, sidebar_w, label);
                 }
             }
-
             if chrome.settings_open {
-                self.draw_settings_panel(
+                self.draw_settings_panel(ctx, full_w, full_h, chrome, settings, hits);
+            }
+            if chrome.help_open {
+                self.draw_help_card(
                     ctx,
                     full_w,
                     full_h,
-                    chrome.is_wide,
-                    settings,
-                    chrome.settings_cursor,
+                    &chrome.help_intro,
+                    chrome.help_scroll,
                     hits,
                 );
-            }
-
-            if chrome.help_open {
-                self.draw_help_card(ctx, full_w, full_h, chrome.reading_mode, hits);
             }
         }
     }
@@ -999,10 +920,9 @@ impl ChromeRenderer {
                 if let Some((txt, align)) = &chrome.notice_toast {
                     self.draw_footer_bar(
                         ctx,
-                        full_w,
                         full_h,
                         footer_h,
-                        0.0,
+                        (20.0, full_w - 20.0),
                         "",
                         chrome.chrome_faded,
                         Some((txt.as_str(), *align)),
@@ -1023,18 +943,11 @@ impl ChromeRenderer {
                 );
             }
 
-            let sidebar_w = chrome
-                .panel
-                .as_ref()
-                .filter(|p| p.mode == TocLayoutMode::Sidebar)
-                .map(|p| p.sidebar_width_px)
-                .unwrap_or(0.0);
             self.draw_footer_bar(
                 ctx,
-                full_w,
                 full_h,
                 footer_h,
-                sidebar_w,
+                (body_area_left, body_area_left + body_area_w),
                 &chrome.footer_right,
                 chrome.chrome_faded,
                 chrome.notice_toast.as_ref().map(|(s, a)| (s.as_str(), *a)),
@@ -1046,49 +959,18 @@ impl ChromeRenderer {
                 self.draw_panel(ctx, full_w, full_h, panel, hits);
             }
 
-            if !chrome.help_open && !chrome.settings_open {
-                match &chrome.popover {
-                    GfxPopoverSnapshot::None => {}
-                    GfxPopoverSnapshot::Selection { show_copy } => {
-                        if let Some(anchor) = selection_anchor_px {
-                            self.draw_selection_pill(
-                                ctx, full_w, full_h, header_h, footer_h, anchor, sidebar_w,
-                                *show_copy, hits,
-                            );
-                        }
-                    }
-                    GfxPopoverSnapshot::Highlight { ann } => {
-                        if let Some(anchor) = active_hl_anchor_px {
-                            self.draw_highlight_pill(
-                                ctx, full_w, full_h, header_h, footer_h, anchor, sidebar_w, ann,
-                                hits,
-                            );
-                        }
-                    }
-                    GfxPopoverSnapshot::NoteEditor(ed) => {
-                        self.draw_note_editor(ctx, full_w, full_h, sidebar_w, ed, hits);
-                    }
-                }
-                if let Some(mode) = chrome.mode_toast {
-                    self.draw_mode_toast(ctx, full_w, full_h, sidebar_w, mode);
-                }
-            }
-
-            if chrome.settings_open {
-                self.draw_settings_panel(
-                    ctx,
-                    full_w,
-                    full_h,
-                    chrome.is_wide,
-                    settings,
-                    chrome.settings_cursor,
-                    hits,
-                );
-            }
-
-            if chrome.help_open {
-                self.draw_help_card(ctx, full_w, full_h, chrome.reading_mode, hits);
-            }
+            self.paint_floating_overlay_only(
+                ctx,
+                full_w,
+                full_h,
+                header_h,
+                footer_h,
+                chrome,
+                settings,
+                selection_anchor_px,
+                active_hl_anchor_px,
+                hits,
+            );
         }
     }
 
@@ -1112,10 +994,8 @@ impl ChromeRenderer {
             } else {
                 self.col_muted
             };
-            let max_w = (area_w - 24.0 * self.scale).max(24.0);
-            let fitted = self.truncate_text(title, self.font_header, max_w);
-            let tw = self.measure_text(&fitted, self.font_header);
-            let tx = area_left + ((area_w - tw) * 0.5).max(0.0);
+            let fitted = self.truncate_text(title, self.font_header, area_w.max(24.0));
+            let tx = area_left;
             let text_h = self.font_header_ascent + self.font_header_descent;
             let y_top = ((header_h - text_h) * 0.55).max(4.0 * self.scale);
             let baseline = canvas_h - (y_top + self.font_header_ascent);
@@ -1127,10 +1007,9 @@ impl ChromeRenderer {
     pub(crate) unsafe fn draw_footer_bar(
         &self,
         ctx: *mut c_void,
-        full_w: f64,
         canvas_h: f64,
         footer_h: f64,
-        min_left_x: f64,
+        span: (f64, f64),
         right_label: &str,
         faded: bool,
         notice: Option<(&str, ToastAlign)>,
@@ -1139,7 +1018,7 @@ impl ChromeRenderer {
             let text_h = self.font_header_ascent + self.font_header_descent;
             let y_top = canvas_h - footer_h + ((footer_h - text_h) * 0.45).max(2.0 * self.scale);
             let baseline = canvas_h - (y_top + self.font_header_ascent);
-            let pad_x = 18.0 * self.scale;
+            let (left_edge, right_edge) = span;
 
             let right_color = if faded && self.palette.has_osc_colors {
                 self.col_faint
@@ -1147,22 +1026,19 @@ impl ChromeRenderer {
                 self.col_muted
             };
 
-            let mut right_start = full_w - pad_x;
+            let mut right_start = right_edge;
             if let Some((txt, ToastAlign::Right)) = notice {
-                let fitted = self.truncate_text(
-                    txt,
-                    self.font_header,
-                    (full_w - min_left_x - pad_x * 2.0).max(40.0),
-                );
+                let fitted =
+                    self.truncate_text(txt, self.font_header, (right_edge - left_edge).max(40.0));
                 let tw = self.measure_text(&fitted, self.font_header);
-                let tx = (full_w - pad_x - tw).max(min_left_x + pad_x);
+                let tx = (right_edge - tw).max(left_edge);
                 self.draw_text(ctx, &fitted, self.font_header, self.col_muted, tx, baseline);
                 return;
             }
 
             if !right_label.is_empty() {
                 let tw = self.measure_text(right_label, self.font_header);
-                let tx = (full_w - pad_x - tw).max(pad_x);
+                let tx = (right_edge - tw).max(left_edge);
                 self.draw_text(
                     ctx,
                     right_label,
@@ -1175,7 +1051,7 @@ impl ChromeRenderer {
             }
 
             if let Some((txt, ToastAlign::Left)) = notice {
-                let lx = min_left_x + pad_x;
+                let lx = left_edge;
                 let max_w = (right_start - lx).max(40.0);
                 let fitted = self.truncate_text(txt, self.font_header, max_w);
                 self.draw_text(ctx, &fitted, self.font_header, self.col_muted, lx, baseline);
@@ -1261,9 +1137,10 @@ impl ChromeRenderer {
             } else {
                 self.col_muted
             };
-            let toc_w = self.measure_text("Contents", toc_font);
+            let toc_w = self.measure_text(tr("Contents", "目录"), toc_font);
             let toc_x = rect.left + pad_x;
-            self.draw_text(ctx, "Contents", toc_font, toc_col, toc_x, tab_baseline);
+            let toc_label = tr("Contents", "目录");
+            self.draw_text(ctx, toc_label, toc_font, toc_col, toc_x, tab_baseline);
             hits.toc_tab_rect = Some(PxRect {
                 left: toc_x - 6.0 * s,
                 top: tab_y - 6.0 * s,
@@ -1272,9 +1149,9 @@ impl ChromeRenderer {
             });
 
             let ann_label = if panel.ann_count > 0 {
-                format!("Notes {}", panel.ann_count)
+                format!("{} {}", tr("Notes", "笔记"), panel.ann_count)
             } else {
-                "Notes".to_string()
+                tr("Notes", "笔记").to_string()
             };
             let ann_font = if panel.active_tab == PanelTab::Annotations {
                 self.font_ui_med
@@ -1446,7 +1323,7 @@ impl ChromeRenderer {
                 let baseline = full_h - (y + self.font_ui_ascent + 4.0 * s);
                 self.draw_text(
                     ctx,
-                    "No annotations",
+                    no_notes_text(),
                     self.font_ui,
                     self.col_muted,
                     rect.left + pad_x,
@@ -1477,7 +1354,7 @@ impl ChromeRenderer {
                     y += 22.0 * s;
                 }
 
-                let has_note = !entry.note.is_empty() || entry.confirm_delete;
+                let has_note = !entry.note.is_empty();
                 let card_h = if has_note { 48.0 * s } else { 28.0 * s };
                 if y + card_h * 0.6 > list_bottom {
                     break;
@@ -1528,17 +1405,7 @@ impl ChromeRenderer {
                 let ex_bl = full_h - (y + 5.0 * s + self.font_ui_ascent);
                 self.draw_text(ctx, &fitted_ex, self.font_ui, ex_col, tx, ex_bl);
 
-                if entry.confirm_delete {
-                    let del_bl = full_h - (y + 26.0 * s + self.font_small_ascent);
-                    self.draw_text(
-                        ctx,
-                        "Press d to delete",
-                        self.font_small,
-                        self.col_muted,
-                        tx,
-                        del_bl,
-                    );
-                } else if !entry.note.is_empty() {
+                if !entry.note.is_empty() {
                     let fitted_n = self.truncate_text(&entry.note, self.font_small, max_tw);
                     let n_bl = full_h - (y + 26.0 * s + self.font_small_ascent);
                     self.draw_text(ctx, &fitted_n, self.font_small, self.col_muted, tx, n_bl);
@@ -1550,129 +1417,104 @@ impl ChromeRenderer {
         }
     }
 
-    pub(crate) unsafe fn draw_help_card(
+    fn help_layout(&self, full_w: f64, full_h: f64) -> HelpLayout {
+        let s = self.scale;
+        let sheet = HelpSheet::new((full_w / (8.0 * s)) as u16, true);
+        let (row_h, pad_y) = (24.0 * s, 20.0 * s);
+        let two = sheet.columns.len() == 2;
+        let w = (if two { 580.0 } else { 300.0 } * s).min(full_w - 16.0 * s);
+        let avail_rows = ((full_h - 24.0 * s - pad_y * 2.0) / row_h).floor().max(1.0) as usize;
+        let rows = sheet.line_count().min(avail_rows);
+        let h = pad_y * 2.0 + rows as f64 * row_h;
+        let (left, top) = ((full_w - w) * 0.5, (full_h - h) * 0.5);
+        HelpLayout {
+            rect: PxRect {
+                left,
+                top,
+                right: left + w,
+                bottom: top + h,
+            },
+            rows,
+            row_h,
+            pad_y,
+            sheet,
+        }
+    }
+
+    pub fn help_max_scroll(&self, full_w: f64, full_h: f64) -> usize {
+        let l = self.help_layout(full_w, full_h);
+        l.sheet.line_count() - l.rows
+    }
+
+    unsafe fn draw_help_card(
         &self,
         ctx: *mut c_void,
         full_w: f64,
         full_h: f64,
-        active_mode: ReadingMode,
+        intro: &[String],
+        scroll: usize,
         hits: &mut GfxUiHitMap,
     ) {
         let s = self.scale;
-        let items = HelpState::entries(active_mode);
-        let two_col = full_w >= 340.0 * s;
-        let card_w = if two_col {
-            (336.0 * s).min(full_w - 24.0 * s)
-        } else {
-            (184.0 * s).min(full_w - 24.0 * s)
-        };
-        let row_h = 28.0 * s;
-        let pad_y = 18.0 * s;
-        let pad_x = 26.0 * s;
-        let rows_count = if two_col { 4 } else { 8 };
-        let card_h = (pad_y * 2.0 + rows_count as f64 * row_h).min(full_h - 16.0 * s);
-
-        let left = (full_w - card_w) * 0.5;
-        let top = (full_h - card_h) * 0.5;
-        let rect = PxRect {
-            left,
-            top,
-            right: left + card_w,
-            bottom: top + card_h,
-        };
+        let l = self.help_layout(full_w, full_h);
+        let rect = l.rect;
         hits.help_rect = Some(rect);
-
+        let text_h = self.font_ui_ascent + self.font_ui_descent;
+        let pad_x = 28.0 * s;
+        let col_w = (rect.right - rect.left - pad_x) / l.sheet.columns.len() as f64;
         unsafe {
-            self.fill_rounded_rect_shadow(
-                ctx,
-                left,
-                full_h - rect.bottom,
-                card_w,
-                card_h,
-                10.0 * s,
-                self.elevated_rgb,
-            );
-
-            let text_h = self.font_ui_ascent + self.font_ui_descent;
-            if two_col {
-                let col_w = (card_w - pad_x * 2.0 - 28.0 * s) * 0.5;
-                let left_kx = left + pad_x;
-                let left_dx = left_kx + 56.0 * s;
-                let right_kx = left + pad_x + col_w + 28.0 * s;
-                let right_dx = right_kx + 50.0 * s;
-
-                for r in 0..4 {
-                    let y = top + pad_y + r as f64 * row_h;
-                    let bl_ui = full_h - (y + (row_h - text_h) * 0.5 + self.font_ui_ascent);
-                    let bl_key = full_h - (y + (row_h - text_h) * 0.5 + self.font_key_ascent);
-                    let (lk, ld) = items[r * 2];
-                    let (rk, rd) = items[r * 2 + 1];
-
-                    let l_is_ascii = lk.is_ascii();
-                    let r_is_ascii = rk.is_ascii();
-                    self.draw_text(
-                        ctx,
-                        lk,
-                        if l_is_ascii {
-                            self.font_key
-                        } else {
-                            self.font_ui_med
-                        },
-                        self.col_fg,
-                        left_kx,
-                        if l_is_ascii { bl_key } else { bl_ui },
-                    );
-                    self.draw_text(ctx, ld, self.font_ui, self.col_muted, left_dx, bl_ui);
-                    self.draw_text(
-                        ctx,
-                        rk,
-                        if r_is_ascii {
-                            self.font_key
-                        } else {
-                            self.font_ui_med
-                        },
-                        self.col_fg,
-                        right_kx,
-                        if r_is_ascii { bl_key } else { bl_ui },
-                    );
-                    self.draw_text(ctx, rd, self.font_ui, self.col_muted, right_dx, bl_ui);
-                }
-            } else {
-                let kx = left + pad_x;
-                let dx = kx + 56.0 * s;
-                for (i, (k, d)) in items.iter().enumerate() {
-                    let y = top + pad_y + i as f64 * row_h;
-                    if y + row_h > rect.bottom {
+            self.fill_card(ctx, rect, full_h);
+            let row_baseline = |row: usize| {
+                let y = rect.top + l.pad_y + row as f64 * l.row_h;
+                full_h - (y + (l.row_h - text_h) * 0.5 + self.font_ui_ascent)
+            };
+            let max_w = rect.right - rect.left - pad_x * 2.0;
+            for (i, line) in intro.iter().enumerate().skip(scroll).take(l.rows) {
+                let (font, color) = if i == 0 {
+                    (self.font_title, self.col_fg)
+                } else {
+                    (self.font_ui, self.col_muted)
+                };
+                let fitted = self.truncate_text(line, font, max_w);
+                let x = rect.left + pad_x;
+                self.draw_text(ctx, &fitted, font, color, x, row_baseline(i - scroll));
+            }
+            for (c, column) in l.sheet.columns.iter().enumerate() {
+                let x = rect.left + pad_x + c as f64 * col_w;
+                for (i, entry) in column.iter().enumerate() {
+                    let Some(row) = (i + INTRO_ROWS).checked_sub(scroll) else {
+                        continue;
+                    };
+                    let Some((key, desc)) = entry else { continue };
+                    if row >= l.rows {
                         break;
                     }
-                    let bl_ui = full_h - (y + (row_h - text_h) * 0.5 + self.font_ui_ascent);
-                    self.draw_text(ctx, k, self.font_ui_med, self.col_fg, kx, bl_ui);
-                    self.draw_text(ctx, d, self.font_ui, self.col_muted, dx, bl_ui);
+                    let bl = row_baseline(row);
+                    self.draw_text(ctx, key, self.font_ui_med, self.col_fg, x, bl);
+                    let dx = x + 84.0 * s;
+                    self.draw_text(ctx, desc, self.font_ui, self.col_muted, dx, bl);
                 }
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_settings_panel(
-        &self,
-        ctx: *mut c_void,
-        full_w: f64,
-        full_h: f64,
-        is_wide: bool,
-        settings: &Settings,
-        cursor: usize,
-        hits: &mut GfxUiHitMap,
-    ) {
+    /// Card rect plus row offsets (top of each item) and the total content height.
+    fn settings_layout(&self, full_w: f64, full_h: f64, is_wide: bool) -> (PxRect, Vec<f64>, f64) {
         let s = self.scale;
         let items = visible_setting_items(true);
-        let row_h = 28.0 * s;
-        let pad_y = 16.0 * s;
-        let pad_x = 20.0 * s;
-        let spacer_h = 10.0 * s;
-
-        let card_w = (284.0 * s).min(full_w - 24.0 * s).max(200.0 * s);
-        let card_h = (pad_y * 2.0 + items.len() as f64 * row_h + spacer_h).min(full_h - 24.0 * s);
+        let (row_h, pad_y, gap) = (28.0 * s, 16.0 * s, 12.0 * s);
+        let mut y = pad_y;
+        let mut tops = Vec::with_capacity(items.len());
+        for item in items {
+            if item.starts_group() {
+                y += gap;
+            }
+            tops.push(y);
+            y += row_h;
+        }
+        let content_h = y + pad_y;
+        let card_w = (300.0 * s).min(full_w - 24.0 * s).max(200.0 * s);
+        let card_h = content_h.min(full_h - 16.0 * s);
         let left = if is_wide {
             (full_w - card_w - 24.0 * s).max(12.0 * s)
         } else {
@@ -1685,30 +1527,44 @@ impl ChromeRenderer {
             right: left + card_w,
             bottom: top + card_h,
         };
+        (rect, tops, content_h)
+    }
+
+    unsafe fn draw_settings_panel(
+        &self,
+        ctx: *mut c_void,
+        full_w: f64,
+        full_h: f64,
+        chrome: &GfxChromeState,
+        settings: &Settings,
+        hits: &mut GfxUiHitMap,
+    ) {
+        let s = self.scale;
+        let cursor = chrome.settings_cursor;
+        let items = visible_setting_items(true);
+        let row_h = 28.0 * s;
+        let pad_x = 20.0 * s;
+        let (rect, tops, content_h) = self.settings_layout(full_w, full_h, chrome.is_wide);
+        let (left, top) = (rect.left, rect.top);
+        let card_h = rect.bottom - rect.top;
+        // Short window: scroll just enough to keep the cursor row on the card.
+        let cursor_bottom = tops.get(cursor).map_or(0.0, |t| t + row_h + 16.0 * s);
+        let scroll = (cursor_bottom - card_h)
+            .max(0.0)
+            .min((content_h - card_h).max(0.0));
         hits.settings_rect = Some(rect);
 
         unsafe {
-            self.fill_rounded_rect_shadow(
-                ctx,
-                left,
-                full_h - rect.bottom,
-                card_w,
-                card_h,
-                10.0 * s,
-                self.elevated_rgb,
-            );
+            self.fill_card(ctx, rect, full_h);
 
             let text_h = self.font_ui_ascent + self.font_ui_descent;
-            let mut y = top + pad_y;
             let right_edge = rect.right - pad_x;
             let ctrl_left = rect.right - 152.0 * s;
 
             for (idx, &item) in items.iter().enumerate() {
-                if item == SettingItem::ResetDefaults {
-                    y += spacer_h;
-                }
-                if y + row_h > rect.bottom - 6.0 * s {
-                    break;
+                let y = top + tops[idx] - scroll;
+                if y < top + 4.0 * s || y + row_h > rect.bottom - 4.0 * s {
+                    continue;
                 }
                 let is_cur = idx == cursor;
                 let row_rect = PxRect {
@@ -1732,7 +1588,12 @@ impl ChromeRenderer {
 
                 let bl = full_h - (y + (row_h - text_h) * 0.5 + self.font_ui_ascent);
                 let label_col = if is_cur { self.col_fg } else { self.col_muted };
-                self.draw_text(ctx, item.label(), self.font_ui, label_col, left + pad_x, bl);
+                let label = if item == SettingItem::ResetDefaults && chrome.settings_confirm_reset {
+                    tr("Reset everything?", "再按一次确认恢复")
+                } else {
+                    item.label()
+                };
+                self.draw_text(ctx, label, self.font_ui, label_col, left + pad_x, bl);
 
                 let mut dec_rect = None;
                 let mut inc_rect = None;
@@ -1876,272 +1737,430 @@ impl ChromeRenderer {
                     inc_rect,
                     item_idx: idx,
                 });
-                y += row_h;
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_selection_pill(
-        &self,
-        ctx: *mut c_void,
-        full_w: f64,
-        full_h: f64,
-        header_h: f64,
-        footer_h: f64,
-        anchor: PxRect,
-        min_x: f64,
-        show_copy: bool,
-        hits: &mut GfxUiHitMap,
-    ) {
-        let s = self.scale;
-        let pill_h = 36.0 * s;
-        let pad_x = 14.0 * s;
-        let dot_step = 26.0 * s;
-        let sep_w = 14.0 * s;
-        let icon_step = 28.0 * s;
-        let icons = if show_copy { 2 } else { 1 };
-        let pill_w = pad_x * 2.0 + 4.0 * dot_step + sep_w + icons as f64 * icon_step - 4.0 * s;
-
-        let rect = place_floating_rect(
-            anchor,
-            pill_w,
-            pill_h,
-            full_w,
-            full_h,
-            header_h,
-            footer_h,
-            min_x,
-            5.5 * s,
-            12.0 * s,
-        );
-        hits.popover_outer = Some(rect);
-
+    unsafe fn fill_card(&self, ctx: *mut c_void, rect: PxRect, full_h: f64) {
         unsafe {
             self.fill_rounded_rect_shadow(
                 ctx,
                 rect.left,
                 full_h - rect.bottom,
-                pill_w,
-                pill_h,
-                10.0 * s,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                12.0 * self.scale,
                 self.elevated_rgb,
             );
-
-            let cy_top = rect.top + pill_h * 0.5;
-            let cy_cg = full_h - cy_top;
-            let mut x = rect.left + pad_x;
-
-            for color in HighlightColor::ALL {
-                let cx = x + dot_step * 0.5 - 2.0 * s;
-                self.fill_circle(ctx, cx, cy_cg, 6.2 * s, self.highlight_dot_rgb(color));
-                hits.popover_items.push((
-                    PxRect {
-                        left: x - 2.0 * s,
-                        top: rect.top,
-                        right: x + dot_step - 2.0 * s,
-                        bottom: rect.bottom,
-                    },
-                    PopoverHitAction::PickColor(color),
-                ));
-                x += dot_step;
-            }
-
-            let sep_x = x + sep_w * 0.35;
-            self.fill_rect(
-                ctx,
-                sep_x,
-                cy_cg - 8.0 * s,
-                1.0 * s,
-                16.0 * s,
-                self.faint_rgb,
-            );
-            x += sep_w;
-
-            let nx = x + icon_step * 0.45;
-            self.stroke_pencil(ctx, nx, cy_cg, 5.5 * s, self.muted_rgb);
-            hits.popover_items.push((
-                PxRect {
-                    left: x,
-                    top: rect.top,
-                    right: x + icon_step,
-                    bottom: rect.bottom,
-                },
-                PopoverHitAction::Note,
-            ));
-            x += icon_step;
-
-            if show_copy {
-                let cx = x + icon_step * 0.45;
-                self.stroke_copy_icon(ctx, cx, cy_cg, 5.0 * s, self.muted_rgb);
-                hits.popover_items.push((
-                    PxRect {
-                        left: x,
-                        top: rect.top,
-                        right: x + icon_step,
-                        bottom: rect.bottom,
-                    },
-                    PopoverHitAction::Copy,
-                ));
-            }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_highlight_pill(
+    /// Placement of the highlight toolbar and the wrapped note below it.
+    fn pill_layout(
+        &self,
+        anchor: PxRect,
+        note: Option<&str>,
+        area: FloatArea,
+    ) -> (PxRect, Vec<String>) {
+        let s = self.scale;
+        // 4 colors, 3 styles, 2 actions, separated by two rules.
+        let base_w = (PILL_PAD_X * 2.0 + 9.0 * PILL_STEP + 2.0 * PILL_SEP) * s;
+        let mut size = (base_w, PILL_H * s);
+        let mut lines = Vec::new();
+        if let Some(note) = note.filter(|n| !n.is_empty()) {
+            let inner = base_w.max((360.0 * s).min(area.full_w - area.min_x - 24.0 * s))
+                - PILL_PAD_X * 2.0 * s;
+            unsafe {
+                lines = self.wrap_text(note, self.font_ui, inner, 8);
+                let widest = lines
+                    .iter()
+                    .map(|l| self.measure_text(l, self.font_ui))
+                    .fold(0.0, f64::max);
+                size.0 = base_w.max(widest + PILL_PAD_X * 2.0 * s);
+            }
+            size.1 += lines.len() as f64 * NOTE_LINE_H * s + 14.0 * s;
+        }
+        (self.place(anchor, size, area), lines)
+    }
+
+    fn place(&self, anchor: PxRect, size: (f64, f64), area: FloatArea) -> PxRect {
+        let s = self.scale;
+        place_floating_rect(
+            anchor,
+            size.0,
+            size.1,
+            area.full_w,
+            area.full_h,
+            area.header_h,
+            area.footer_h,
+            area.min_x,
+            5.5 * s,
+            12.0 * s,
+        )
+    }
+
+    /// Toolbar for a selection (`ann` is `None`) or an existing highlight.
+    unsafe fn draw_pill(
         &self,
         ctx: *mut c_void,
-        full_w: f64,
-        full_h: f64,
-        header_h: f64,
-        footer_h: f64,
         anchor: PxRect,
-        min_x: f64,
-        ann: &Annotation,
+        area: FloatArea,
+        ann: Option<&Annotation>,
+        color: HighlightColor,
         hits: &mut GfxUiHitMap,
     ) {
         let s = self.scale;
-        let bar_h = 36.0 * s;
-        let pad_x = 14.0 * s;
-        let dot_step = 26.0 * s;
-        let sep_w = 14.0 * s;
-        let icon_step = 28.0 * s;
-        let base_w = pad_x * 2.0 + 4.0 * dot_step + sep_w + 2.0 * icon_step - 4.0 * s;
-
-        let note_trimmed = ann.note.trim();
-        let max_card_w = (320.0 * s).min(full_w - min_x - 24.0 * s).max(base_w);
-        let note_lines: Vec<String> = if note_trimmed.is_empty() {
-            Vec::new()
-        } else {
-            unsafe { self.wrap_text(note_trimmed, self.font_ui, max_card_w - pad_x * 2.0, 3) }
-        };
-
-        let card_w = if note_lines.is_empty() {
-            base_w
-        } else {
-            let max_lw = note_lines
-                .iter()
-                .map(|l| unsafe { self.measure_text(l, self.font_ui) })
-                .fold(0.0f64, f64::max);
-            (max_lw + pad_x * 2.0).clamp(base_w, max_card_w)
-        };
-        let note_line_h = 20.0 * s;
-        let card_h = if note_lines.is_empty() {
-            bar_h
-        } else {
-            bar_h + 6.0 * s + note_lines.len() as f64 * note_line_h + 10.0 * s
-        };
-
-        let rect = place_floating_rect(
-            anchor,
-            card_w,
-            card_h,
-            full_w,
-            full_h,
-            header_h,
-            footer_h,
-            min_x,
-            5.5 * s,
-            12.0 * s,
-        );
+        let full_h = area.full_h;
+        let (rect, note_lines) = self.pill_layout(anchor, ann.map(|a| a.note.trim()), area);
         hits.popover_outer = Some(rect);
+        let cy = full_h - (rect.top + PILL_H * s * 0.5);
+        let step = PILL_STEP * s;
+        let mut x = rect.left + PILL_PAD_X * s;
+        let mut push_hit = |x: f64, action: PopoverHitAction| {
+            hits.popover_items.push((
+                PxRect {
+                    left: x,
+                    top: rect.top,
+                    right: x + step,
+                    bottom: rect.top + PILL_H * s,
+                },
+                action,
+            ));
+        };
 
         unsafe {
-            self.fill_rounded_rect_shadow(
-                ctx,
-                rect.left,
-                full_h - rect.bottom,
-                card_w,
-                card_h,
-                10.0 * s,
-                self.elevated_rgb,
-            );
-
-            let cy_top = rect.top + bar_h * 0.5;
-            let cy_cg = full_h - cy_top;
-            let mut x = rect.left + pad_x;
-
-            for color in HighlightColor::ALL {
-                let cx = x + dot_step * 0.5 - 2.0 * s;
-                let col = self.highlight_dot_rgb(color);
-                if color == ann.color {
-                    self.fill_circle(ctx, cx, cy_cg, 4.8 * s, col);
-                    self.stroke_circle(ctx, cx, cy_cg, 7.6 * s, 1.5 * s, col);
-                } else {
-                    self.fill_circle(ctx, cx, cy_cg, 6.0 * s, col);
-                }
-                hits.popover_items.push((
-                    PxRect {
-                        left: x - 2.0 * s,
-                        top: rect.top,
-                        right: x + dot_step - 2.0 * s,
-                        bottom: rect.top + bar_h,
-                    },
-                    PopoverHitAction::PickColor(color),
-                ));
-                x += dot_step;
-            }
-
-            let sep_x = x + sep_w * 0.35;
-            self.fill_rect(
-                ctx,
-                sep_x,
-                cy_cg - 8.0 * s,
-                1.0 * s,
-                16.0 * s,
-                self.faint_rgb,
-            );
-            x += sep_w;
-
-            let nx = x + icon_step * 0.45;
-            self.stroke_pencil(ctx, nx, cy_cg, 5.5 * s, self.muted_rgb);
-            hits.popover_items.push((
-                PxRect {
-                    left: x,
-                    top: rect.top,
-                    right: x + icon_step,
-                    bottom: rect.top + bar_h,
-                },
-                PopoverHitAction::Note,
-            ));
-            x += icon_step;
-
-            let dx = x + icon_step * 0.45;
-            self.stroke_cross(ctx, dx, cy_cg, 4.6 * s, self.muted_rgb);
-            hits.popover_items.push((
-                PxRect {
-                    left: x,
-                    top: rect.top,
-                    right: x + icon_step,
-                    bottom: rect.top + bar_h,
-                },
-                PopoverHitAction::Delete,
-            ));
-
-            if !note_lines.is_empty() {
-                let div_y = rect.top + bar_h + 1.0 * s;
+            self.fill_card(ctx, rect, full_h);
+            let separator = |x: f64| {
                 self.fill_rect(
                     ctx,
-                    rect.left + pad_x,
-                    full_h - div_y,
-                    card_w - pad_x * 2.0,
+                    x + PILL_SEP * s * 0.5,
+                    cy - 8.0 * s,
                     1.0 * s,
-                    blend_rgb(self.fg, self.elevated_rgb, 0.10),
+                    16.0 * s,
+                    self.faint_rgb,
                 );
-                let mut ny = div_y + 7.0 * s;
-                for line in &note_lines {
-                    let bl = full_h - (ny + self.font_ui_ascent);
-                    self.draw_text(
+            };
+
+            for c in HighlightColor::ALL {
+                let cx = x + step * 0.5;
+                let rgb = self.highlight_dot_rgb(c);
+                if ann.is_some_and(|a| a.color == c) {
+                    self.fill_circle(ctx, cx, cy, 4.8 * s, rgb);
+                    self.stroke_circle(ctx, cx, cy, 7.6 * s, 1.5 * s, rgb);
+                } else {
+                    self.fill_circle(ctx, cx, cy, 6.2 * s, rgb);
+                }
+                push_hit(x, PopoverHitAction::PickColor(c));
+                x += step;
+            }
+            separator(x);
+            x += PILL_SEP * s;
+
+            let accent = self.highlight_dot_rgb(color);
+            let a_w = self.measure_text("A", self.font_ui_med);
+            for style in HighlightStyle::ALL {
+                let cx = x + step * 0.5;
+                let active = ann.is_none_or(|a| a.style == style);
+                let half = 8.0 * s;
+                match style {
+                    HighlightStyle::Marker => self.fill_rounded_rect(
                         ctx,
-                        line,
-                        self.font_ui,
-                        self.col_muted,
-                        rect.left + pad_x,
-                        bl,
-                    );
-                    ny += note_line_h;
+                        cx - half,
+                        cy - half,
+                        half * 2.0,
+                        half * 2.0,
+                        3.0 * s,
+                        blend_rgb(accent, self.elevated_rgb, 0.45),
+                    ),
+                    HighlightStyle::Wave => {
+                        for i in 0..4 {
+                            let x0 = cx - half + i as f64 * half * 0.5;
+                            let (y0, y1) = if i % 2 == 0 {
+                                (-10.5, -7.5)
+                            } else {
+                                (-7.5, -10.5)
+                            };
+                            self.stroke_segment(
+                                ctx,
+                                (x0, cy + y0 * s),
+                                (x0 + half * 0.5, cy + y1 * s),
+                                1.5 * s,
+                                accent,
+                            );
+                        }
+                    }
+                    HighlightStyle::Line => self.stroke_segment(
+                        ctx,
+                        (cx - half, cy - 9.0 * s),
+                        (cx + half, cy - 9.0 * s),
+                        1.8 * s,
+                        accent,
+                    ),
+                }
+                self.draw_text(
+                    ctx,
+                    "A",
+                    self.font_ui_med,
+                    if active { self.col_fg } else { self.col_muted },
+                    cx - a_w * 0.5,
+                    cy - 4.6 * s,
+                );
+                push_hit(x, PopoverHitAction::PickStyle(style));
+                x += step;
+            }
+            separator(x);
+            x += PILL_SEP * s;
+
+            let icon = blend_rgb(self.fg, self.elevated_rgb, 0.72);
+            self.stroke_pencil(ctx, x + step * 0.5, cy, 5.5 * s, icon);
+            push_hit(x, PopoverHitAction::Note);
+            x += step;
+            if ann.is_some() {
+                self.stroke_cross(ctx, x + step * 0.5, cy, 4.6 * s, icon);
+                push_hit(x, PopoverHitAction::Delete);
+            } else {
+                self.stroke_copy_icon(ctx, x + step * 0.5, cy, 5.0 * s, icon);
+                push_hit(x, PopoverHitAction::Copy);
+            }
+
+            let mut ny = rect.top + PILL_H * s;
+            for line in &note_lines {
+                let bl = full_h - (ny + self.font_ui_ascent);
+                let nx = rect.left + PILL_PAD_X * s;
+                self.draw_text(ctx, line, self.font_ui, self.col_fg, nx, bl);
+                ny += NOTE_LINE_H * s;
+            }
+        }
+    }
+
+    fn footnote_layout(
+        &self,
+        anchor: PxRect,
+        text: &str,
+        area: FloatArea,
+    ) -> (PxRect, Vec<String>) {
+        let s = self.scale;
+        let pad = 18.0 * s;
+        let max_w = (440.0 * s)
+            .min(area.full_w - area.min_x - 24.0 * s)
+            .max(120.0 * s)
+            - pad * 2.0;
+        let max_lines = ((area.full_h * 0.5) / (NOTE_LINE_H * s)).floor().max(1.0) as usize;
+        let (lines, widest) = unsafe {
+            let lines = self.wrap_text(text, self.font_ui, max_w, max_lines.min(14));
+            let widest = lines
+                .iter()
+                .map(|l| self.measure_text(l, self.font_ui))
+                .fold(0.0, f64::max);
+            (lines, widest)
+        };
+        let size = (
+            widest + pad * 2.0,
+            lines.len() as f64 * NOTE_LINE_H * s + 26.0 * s,
+        );
+        (self.place(anchor, size, area), lines)
+    }
+
+    unsafe fn draw_footnote(
+        &self,
+        ctx: *mut c_void,
+        anchor: PxRect,
+        text: &str,
+        area: FloatArea,
+        hits: &mut GfxUiHitMap,
+    ) {
+        let s = self.scale;
+        let (rect, lines) = self.footnote_layout(anchor, text, area);
+        hits.popover_outer = Some(rect);
+        unsafe {
+            self.fill_card(ctx, rect, area.full_h);
+            for (i, line) in lines.iter().enumerate() {
+                let y = rect.top + 13.0 * s + i as f64 * NOTE_LINE_H * s;
+                let bl = area.full_h - (y + self.font_ui_ascent);
+                self.draw_text(
+                    ctx,
+                    line,
+                    self.font_ui,
+                    self.col_fg,
+                    rect.left + 18.0 * s,
+                    bl,
+                );
+            }
+        }
+    }
+
+    pub fn picker_max_rows(&self, full_h: f64) -> usize {
+        let s = self.scale;
+        ((full_h * 0.8 - 80.0 * s) / (PICKER_ROW_H * s))
+            .floor()
+            .clamp(1.0, 16.0) as usize
+    }
+
+    fn picker_layout(&self, view: &PickerView, area: FloatArea) -> PickerLayout {
+        let s = self.scale;
+        let want = match view.kind {
+            PickerKind::Goto => 180.0,
+            PickerKind::Fonts => 400.0,
+            _ => 620.0,
+        };
+        let w = (want * s).min(area.full_w - 24.0 * s);
+        let input_h = 50.0 * s;
+        let list_h = view.rows.len() as f64 * PICKER_ROW_H * s;
+        let h = input_h + list_h + if view.rows.is_empty() { 0.0 } else { 14.0 * s };
+        let left = (area.full_w - w) * 0.5;
+        let top = (area.full_h * 0.12).min((area.full_h - h) * 0.5).max(4.0);
+        PickerLayout {
+            rect: PxRect {
+                left,
+                top,
+                right: left + w,
+                bottom: top + h,
+            },
+            list_top: top + input_h,
+        }
+    }
+
+    unsafe fn draw_picker(
+        &self,
+        ctx: *mut c_void,
+        view: &PickerView,
+        area: FloatArea,
+        hits: &mut GfxUiHitMap,
+    ) {
+        let s = self.scale;
+        let full_h = area.full_h;
+        let PickerLayout { rect, list_top } = self.picker_layout(view, area);
+        hits.picker_rect = Some(rect);
+        let pad_x = 22.0 * s;
+        let (x0, x1) = (rect.left + pad_x, rect.right - pad_x);
+        let text_h = self.font_ui_ascent + self.font_ui_descent;
+        let baseline = |top: f64, h: f64| full_h - (top + (h - text_h) * 0.5 + self.font_ui_ascent);
+
+        unsafe {
+            self.fill_card(ctx, rect, full_h);
+            let input_h = list_top - rect.top;
+            let bl = baseline(rect.top, input_h);
+            let count_w = self.measure_text(&view.count, self.font_ui);
+            self.draw_text(
+                ctx,
+                &view.count,
+                self.font_ui,
+                self.col_muted,
+                x1 - count_w,
+                bl,
+            );
+
+            let query_w = x1 - x0 - count_w - 16.0 * s;
+            let mut shown = view.query.as_str();
+            while self.measure_text(shown, self.font_ui_med) > query_w {
+                let Some(c) = shown.chars().next() else { break };
+                shown = &shown[c.len_utf8()..];
+            }
+            self.draw_text(ctx, shown, self.font_ui_med, self.col_fg, x0, bl);
+            // Trailing spaces have no ink but must still push the caret.
+            let caret_x = x0 + self.measure_text(shown, self.font_ui_med) + 1.0 * s;
+            let caret_h = 17.0 * s;
+            let caret_mid = rect.top + input_h * 0.5;
+            self.fill_rect(
+                ctx,
+                caret_x,
+                full_h - (caret_mid + caret_h * 0.5),
+                1.6 * s,
+                caret_h,
+                self.fg,
+            );
+            hits.caret_px = Some((caret_x, caret_mid));
+
+            let row_h = PICKER_ROW_H * s;
+            for (i, row) in view.rows.iter().enumerate() {
+                let top = list_top + i as f64 * row_h;
+                let bl = baseline(top, row_h);
+                match row {
+                    PickerRow::Heading(title) => {
+                        let t = self.truncate_text(title, self.font_small, x1 - x0);
+                        self.draw_text(ctx, &t, self.font_small, self.col_muted, x0, bl);
+                    }
+                    PickerRow::Item {
+                        idx,
+                        text,
+                        mark,
+                        trailing,
+                        selected,
+                        font,
+                    } => {
+                        let row_rect = PxRect {
+                            left: rect.left + 10.0 * s,
+                            top,
+                            right: rect.right - 10.0 * s,
+                            bottom: top + row_h,
+                        };
+                        if *selected {
+                            self.fill_rounded_rect(
+                                ctx,
+                                row_rect.left,
+                                full_h - row_rect.bottom,
+                                row_rect.right - row_rect.left,
+                                row_h,
+                                6.0 * s,
+                                self.cursor_rgb,
+                            );
+                        }
+                        let tw = self.measure_text(trailing, self.font_ui);
+                        self.draw_text(ctx, trailing, self.font_ui, self.col_muted, x1 - tw, bl);
+                        let gap = if tw > 0.0 { 16.0 * s } else { 0.0 };
+                        let body = self.truncate_text(text, self.font_ui, x1 - x0 - tw - gap);
+                        if !mark.is_empty() && body.is_char_boundary(mark.end.min(body.len())) {
+                            let end = mark.end.min(body.len());
+                            let start = mark.start.min(end);
+                            let mx0 = x0 + self.measure_text(&body[..start], self.font_ui);
+                            let mx1 = x0 + self.measure_text(&body[..end], self.font_ui);
+                            self.fill_rounded_rect(
+                                ctx,
+                                mx0 - 1.0 * s,
+                                full_h - (top + row_h * 0.5 + 9.5 * s),
+                                mx1 - mx0 + 2.0 * s,
+                                19.0 * s,
+                                3.0 * s,
+                                color_to_rgb(self.palette.selection_bg, self.faint_rgb),
+                            );
+                        }
+                        if let Some(name) = font {
+                            // Fonts introduce themselves in their own face.
+                            let face = make_font(name, 16.0 * s);
+                            self.draw_text(ctx, &body, face, self.col_fg, x0, bl);
+                            CFRelease(face);
+                        } else {
+                            self.draw_text(ctx, &body, self.font_ui, self.col_fg, x0, bl);
+                        }
+                        hits.picker_rows.push((row_rect, *idx));
+                    }
                 }
             }
+        }
+    }
+
+    unsafe fn stroke_segment(
+        &self,
+        ctx: CGContextRef,
+        from: (f64, f64),
+        to: (f64, f64),
+        width: f64,
+        rgb: Rgb,
+    ) {
+        unsafe {
+            CGContextSetRGBStrokeColor(
+                ctx,
+                rgb.r as f64 / 255.0,
+                rgb.g as f64 / 255.0,
+                rgb.b as f64 / 255.0,
+                1.0,
+            );
+            CGContextSetLineWidth(ctx, width);
+            CGContextSetLineCap(ctx, K_CG_LINE_CAP_ROUND);
+            CGContextBeginPath(ctx);
+            CGContextMoveToPoint(ctx, from.0, from.1);
+            CGContextAddLineToPoint(ctx, to.0, to.1);
+            CGContextStrokePath(ctx);
         }
     }
 
@@ -2221,6 +2240,7 @@ impl ChromeRenderer {
                         let prefix = &seg[..cur_byte_in_line.min(seg.len())];
                         let cx = left + pad_x + self.measure_text(prefix, self.font_ui);
                         let caret_h = 16.0 * s;
+                        hits.caret_px = Some((cx, y + caret_h * 0.5));
                         self.fill_rect(
                             ctx,
                             cx,
@@ -2245,19 +2265,15 @@ impl ChromeRenderer {
         }
     }
 
-    pub(crate) unsafe fn draw_mode_toast(
+    pub(crate) unsafe fn draw_label_toast(
         &self,
         ctx: *mut c_void,
         full_w: f64,
         full_h: f64,
         min_x: f64,
-        mode: ReadingMode,
+        label: &str,
     ) {
         let s = self.scale;
-        let label = match mode {
-            ReadingMode::Paged => "Paged",
-            ReadingMode::Scroll => "Scroll",
-        };
         unsafe {
             let tw = self.measure_text(label, self.font_ui_med);
             let pill_w = tw + 36.0 * s;
@@ -2289,7 +2305,7 @@ impl ChromeRenderer {
 
     pub(crate) unsafe fn draw_too_small(&self, ctx: *mut c_void, full_w: f64, full_h: f64) {
         unsafe {
-            let msg = "Window too small";
+            let msg = tr("Window too small", "窗口太小了");
             let tw = self.measure_text(msg, self.font_ui);
             let text_h = self.font_ui_ascent + self.font_ui_descent;
             let tx = ((full_w - tw) * 0.5).max(4.0);
@@ -3007,7 +3023,7 @@ impl Drop for ChromeRenderer {
             CGColorRelease(self.col_faint);
             CGColorRelease(self.col_muted);
             CGColorRelease(self.col_fg);
-            CFRelease(self.font_key);
+            CFRelease(self.font_title);
             CFRelease(self.font_small);
             CFRelease(self.font_ui_med);
             CFRelease(self.font_ui);

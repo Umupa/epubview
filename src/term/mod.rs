@@ -2,6 +2,7 @@ pub mod clipboard;
 pub mod grid;
 pub mod palette;
 pub mod probe;
+pub mod theme;
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +15,7 @@ static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ENABLED_2027: AtomicBool = AtomicBool::new(false);
 static ENABLED_2031: AtomicBool = AtomicBool::new(false);
 static ENABLED_1016: AtomicBool = AtomicBool::new(false);
+static THEMED: AtomicBool = AtomicBool::new(false);
 static GFX_CLEANUP_NEEDED: AtomicBool = AtomicBool::new(false);
 
 pub struct TerminalSession {
@@ -60,7 +62,7 @@ impl TerminalSession {
             init_seq.extend_from_slice(b"\x1b[?2031h");
             ENABLED_2031.store(true, Ordering::SeqCst);
         }
-        init_seq.extend_from_slice(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        init_seq.extend_from_slice(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h");
 
         {
             let mut stdout = io::stdout();
@@ -73,6 +75,14 @@ impl TerminalSession {
             palette,
             width_policy,
         })
+    }
+
+    pub fn set_terminal_colors(colors: Option<(probe::Rgb, probe::Rgb)>) -> io::Result<()> {
+        let was = THEMED.swap(colors.is_some(), Ordering::SeqCst);
+        if !was && colors.is_none() {
+            return Ok(());
+        }
+        theme::write_terminal_colors(&mut io::stdout(), colors)
     }
 
     pub fn mark_gfx_active() {
@@ -112,7 +122,10 @@ pub fn restore_terminal() {
     if ENABLED_1016.swap(false, Ordering::SeqCst) {
         seq.extend_from_slice(b"\x1b[?1016l");
     }
-    seq.extend_from_slice(b"\x1b[?1006l\x1b[?1002l\x1b[?1000l");
+    if THEMED.swap(false, Ordering::SeqCst) {
+        let _ = theme::write_terminal_colors(&mut seq, None);
+    }
+    seq.extend_from_slice(b"\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l");
     if ENABLED_2027.swap(false, Ordering::SeqCst) {
         seq.extend_from_slice(b"\x1b[?2027l");
     }

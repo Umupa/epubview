@@ -1,10 +1,10 @@
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 
+use crate::i18n::tr;
 use crate::layout::WidthPolicy;
-use crate::term::grid::CellGrid;
+use crate::term::grid::{CellAttrs, CellGrid};
 use crate::term::palette::Palette;
-use crate::ui::OverlayRect;
-use crate::viewport::ReadingMode;
+use crate::ui::{OverlayRect, truncate_to_width};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelpAction {
@@ -13,10 +13,110 @@ pub enum HelpAction {
     Closed,
 }
 
+pub type HelpEntry = (&'static str, &'static str);
+
+/// Key, English, Chinese.
+type Shortcut = (&'static str, &'static str, &'static str);
+
+const MOVE: [Shortcut; 7] = [
+    ("Space  →", "Next page", "下一页"),
+    ("b  ←", "Previous page", "上一页"),
+    ("j  k", "Down, up", "向下、向上"),
+    ("{  }", "Chapter", "上一章、下一章"),
+    ("g  G", "Chapter start, end", "章首、章末"),
+    ("o  O", "Back, forward", "回到刚才、再前进"),
+    (":", "Go to percent", "跳到百分比"),
+];
+const FIND: [Shortcut; 7] = [
+    ("/", "Search", "全书搜索"),
+    ("n  N", "Next, previous match", "下一处、上一处"),
+    ("Tab", "Contents", "目录"),
+    ("i", "Notes", "笔记"),
+    ("B", "Books", "换一本书"),
+    ("f  F", "Next, previous link", "下一个、上一个链接"),
+    ("Enter", "Open link", "打开链接或注释"),
+];
+const MARK: [Shortcut; 7] = [
+    ("v  j  k", "Select sentences", "逐句选择"),
+    ("J  K", "Grow, shrink", "多选一句、少选一句"),
+    ("1 – 4", "Highlight", "划线"),
+    ("s", "Highlight style", "换划线样式"),
+    ("n", "Note", "写想法"),
+    ("y", "Copy", "复制"),
+    ("d  u", "Delete, undo", "删除、撤销"),
+];
+const LOOK_GFX: [Shortcut; 7] = [
+    ("+  -", "Text size", "字号"),
+    ("<  >", "Page width", "页宽"),
+    ("T", "Fonts", "字体"),
+    ("c", "Theme", "主题"),
+    ("m", "Pages or scroll", "翻页或滚动"),
+    (",", "Settings", "设置"),
+    ("q", "Close, quit", "关闭、退出"),
+];
+const LOOK_TEXT: [Shortcut; 7] = [
+    ("<  >", "Page width", "页宽"),
+    ("c", "Theme", "主题"),
+    ("m", "Pages or scroll", "翻页或滚动"),
+    (",", "Settings", "设置"),
+    ("Ctrl l", "Redraw", "重画屏幕"),
+    ("Esc", "Dismiss", "收起"),
+    ("q", "Close, quit", "关闭、退出"),
+];
+
+fn localized((key, en, zh): Shortcut) -> HelpEntry {
+    let key = match key {
+        "Space  →" => tr(key, "空格  →"),
+        "Enter" => tr(key, "回车"),
+        _ => key,
+    };
+    (key, tr(en, zh))
+}
+
+/// Name, what this is, a word to the reader, and a gap.
+pub const INTRO_ROWS: usize = 4;
+
+const TWO_COLUMN_MIN_COLS: u16 = 68;
+pub const KEY_COLS: u16 = 10;
+
+/// Help as printable lines. `None` is a gap between groups.
+pub struct HelpSheet {
+    pub columns: Vec<Vec<Option<HelpEntry>>>,
+}
+
+impl HelpSheet {
+    pub fn new(cols: u16, gfx: bool) -> Self {
+        let look = if gfx { LOOK_GFX } else { LOOK_TEXT };
+        let stack = |groups: &[[Shortcut; 7]]| {
+            let mut out = Vec::new();
+            for (i, g) in groups.iter().enumerate() {
+                if i > 0 {
+                    out.push(None);
+                }
+                out.extend(g.iter().copied().map(localized).map(Some));
+            }
+            out
+        };
+        let columns = if cols >= TWO_COLUMN_MIN_COLS {
+            vec![stack(&[MOVE, MARK]), stack(&[FIND, look])]
+        } else {
+            vec![stack(&[MOVE, FIND, MARK, look])]
+        };
+        Self { columns }
+    }
+
+    pub fn line_count(&self) -> usize {
+        INTRO_ROWS + self.columns.iter().map(Vec::len).max().unwrap_or(0)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct HelpState {
     pub is_open: bool,
     pub scroll: usize,
+    pub gfx: bool,
+    /// The first [`INTRO_ROWS`] lines, without the gap.
+    pub intro: Vec<String>,
 }
 
 impl HelpState {
@@ -30,82 +130,45 @@ impl HelpState {
         self.scroll = 0;
     }
 
-    pub fn toggle(&mut self) {
-        if self.is_open {
-            self.close();
-        } else {
-            self.open();
+    pub fn rect(cols: u16, rows: u16, gfx: bool) -> OverlayRect {
+        let sheet = HelpSheet::new(cols, gfx);
+        let want_w = if sheet.columns.len() == 2 { 66 } else { 36 };
+        let w = want_w.min(cols);
+        let h = (sheet.line_count() as u16 + 2).min(rows);
+        OverlayRect {
+            x: (cols - w) / 2,
+            y: (rows - h) / 2,
+            w,
+            h,
         }
     }
 
-    pub fn entries(active_mode: ReadingMode) -> [(&'static str, &'static str); 8] {
-        let mode_target = match active_mode {
-            ReadingMode::Paged => "Scroll",
-            ReadingMode::Scroll => "Paged",
-        };
-        [
-            ("Space", "Next"),
-            ("Tab", "TOC"),
-            ("←", "Prev"),
-            ("i", "Notes"),
-            ("m", mode_target),
-            (",", "Prefs"),
-            ("Drag", "Copy"),
-            ("q", "Quit"),
-        ]
+    pub fn max_scroll(cols: u16, rows: u16, gfx: bool) -> usize {
+        let visible = Self::rect(cols, rows, gfx).inner_h() as usize;
+        HelpSheet::new(cols, gfx)
+            .line_count()
+            .saturating_sub(visible)
     }
 
-    pub fn rect(cols: u16, rows: u16) -> OverlayRect {
-        if cols >= 32 && rows >= 6 {
-            let w = 32u16;
-            let h = 6u16;
-            OverlayRect {
-                x: cols.saturating_sub(w) / 2,
-                y: rows.saturating_sub(h) / 2,
-                w,
-                h,
-            }
-        } else if cols >= 24 && rows >= 5 {
-            let w = 24u16;
-            let h = 6u16.min(rows);
-            OverlayRect {
-                x: cols.saturating_sub(w) / 2,
-                y: rows.saturating_sub(h) / 2,
-                w,
-                h,
-            }
-        } else {
-            OverlayRect {
-                x: 0,
-                y: 0,
-                w: cols,
-                h: rows,
-            }
+    fn scroll_by(&mut self, delta: isize, cols: u16, rows: u16) -> HelpAction {
+        let max = Self::max_scroll(cols, rows, self.gfx);
+        let next = self.scroll.saturating_add_signed(delta).min(max);
+        if next == self.scroll {
+            return HelpAction::Noop;
         }
-    }
-
-    fn needs_scroll(cols: u16, rows: u16) -> bool {
-        (cols < 24 || rows < 5) && (rows as usize) < 8
+        self.scroll = next;
+        HelpAction::Redraw
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, cols: u16, rows: u16) -> HelpAction {
-        if Self::needs_scroll(cols, rows) {
-            let max_scroll = 8usize.saturating_sub(rows as usize);
+        if Self::max_scroll(cols, rows, self.gfx) > 0 {
             match key.code {
-                KeyCode::Char('j') | KeyCode::Down => {
-                    if self.scroll < max_scroll {
-                        self.scroll += 1;
-                        return HelpAction::Redraw;
-                    }
-                    return HelpAction::Noop;
+                KeyCode::Char('j') | KeyCode::Down => return self.scroll_by(1, cols, rows),
+                KeyCode::Char('k') | KeyCode::Up => return self.scroll_by(-1, cols, rows),
+                KeyCode::Char(' ') | KeyCode::PageDown => {
+                    return self.scroll_by(rows as isize / 2, cols, rows);
                 }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    if self.scroll > 0 {
-                        self.scroll -= 1;
-                        return HelpAction::Redraw;
-                    }
-                    return HelpAction::Noop;
-                }
+                KeyCode::PageUp => return self.scroll_by(-(rows as isize / 2), cols, rows),
                 _ => {}
             }
         }
@@ -114,116 +177,59 @@ impl HelpState {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent, cols: u16, rows: u16) -> HelpAction {
-        let rect = Self::rect(cols, rows);
         match mouse.kind {
-            MouseEventKind::ScrollDown if Self::needs_scroll(cols, rows) => {
-                let max_scroll = 8usize.saturating_sub(rows as usize);
-                if self.scroll < max_scroll {
-                    self.scroll += 1;
-                    HelpAction::Redraw
-                } else {
-                    HelpAction::Noop
-                }
-            }
-            MouseEventKind::ScrollUp if Self::needs_scroll(cols, rows) => {
-                if self.scroll > 0 {
-                    self.scroll -= 1;
-                    HelpAction::Redraw
-                } else {
-                    HelpAction::Noop
-                }
-            }
-            MouseEventKind::Down(MouseButton::Left) => {
-                if !rect.contains(mouse.column, mouse.row) {
-                    self.close();
-                    HelpAction::Closed
-                } else {
-                    HelpAction::Noop
-                }
+            MouseEventKind::ScrollDown => self.scroll_by(1, cols, rows),
+            MouseEventKind::ScrollUp => self.scroll_by(-1, cols, rows),
+            MouseEventKind::Down(MouseButton::Left)
+                if !Self::rect(cols, rows, self.gfx).contains(mouse.column, mouse.row) =>
+            {
+                self.close();
+                HelpAction::Closed
             }
             _ => HelpAction::Noop,
         }
     }
 
-    pub fn paint(
-        &self,
-        grid: &mut CellGrid,
-        active_mode: ReadingMode,
-        policy: &WidthPolicy,
-        palette: &Palette,
-    ) {
-        let cols = grid.cols();
-        let rows = grid.rows();
-        let rect = Self::rect(cols, rows);
+    pub fn paint(&self, grid: &mut CellGrid, policy: &WidthPolicy, palette: &Palette) {
+        let (cols, rows) = (grid.cols(), grid.rows());
+        let rect = Self::rect(cols, rows, false);
         let bg = palette.surface_elevated_bg;
-        let bg_style = palette.text_on(bg);
         let key_style = palette.text_on(bg);
         let desc_style = palette.muted_on(bg);
+        grid.fill_rect(rect.x, rect.y, rect.w, rect.h, key_style);
 
-        grid.fill_rect(rect.x, rect.y, rect.w, rect.h, bg_style);
-
-        let items = Self::entries(active_mode);
-
-        if rect.w >= 32 && rect.h >= 6 {
-            let left_key_x = rect.x + 3;
-            let left_desc_x = left_key_x + 6;
-            let right_key_x = rect.x + 19;
-            let right_desc_x = right_key_x + 5;
-
-            for row_idx in 0..4u16 {
-                let y = rect.y + 1 + row_idx;
-                if y >= rect.y + rect.h {
-                    break;
-                }
-                let (lk, ld) = items[(row_idx * 2) as usize];
-                let (rk, rd) = items[(row_idx * 2 + 1) as usize];
-                grid.put_str(left_key_x, y, 6, lk, policy, key_style);
-                grid.put_str(left_desc_x, y, 6, ld, policy, desc_style);
-                grid.put_str(right_key_x, y, 5, rk, policy, key_style);
-                grid.put_str(
-                    right_desc_x,
-                    y,
-                    (rect.x + rect.w).saturating_sub(right_desc_x + 1),
-                    rd,
-                    policy,
-                    desc_style,
-                );
+        let sheet = HelpSheet::new(cols, false);
+        let intro_w = rect.w.saturating_sub(6);
+        for (i, line) in self.intro.iter().enumerate().skip(self.scroll) {
+            let row = i - self.scroll;
+            if row >= rect.inner_h() as usize {
+                break;
             }
-        } else if rect.w >= 24 && rect.h >= 5 {
-            let top_pad = u16::from(rect.h >= 6);
-            let left_key_x = rect.x + 1;
-            let left_desc_x = left_key_x + 6;
-            let right_key_x = rect.x + 14;
-            let right_desc_x = right_key_x + 4;
-
-            for row_idx in 0..4u16 {
-                let y = rect.y + top_pad + row_idx;
-                if y >= rect.y + rect.h {
-                    break;
-                }
-                let (lk, ld) = items[(row_idx * 2) as usize];
-                let (rk, rd) = items[(row_idx * 2 + 1) as usize];
-                grid.put_str(left_key_x, y, 6, lk, policy, key_style);
-                grid.put_str(left_desc_x, y, 6, ld, policy, desc_style);
-                grid.put_str(right_key_x, y, 4, rk, policy, key_style);
-                grid.put_str(right_desc_x, y, 5, rd, policy, desc_style);
+            let mut style = desc_style;
+            if i == 0 {
+                style = key_style;
+                style.attrs = style.attrs.union(CellAttrs::BOLD);
             }
-        } else {
-            let max_scroll = items.len().saturating_sub(rect.h as usize);
-            let start = self.scroll.min(max_scroll);
-            let pad_y = u16::from(rect.h as usize >= items.len() + 2);
-            let kx = rect.x + 1;
-            let dx = kx + 5;
-            for (row_offset, (k, d)) in items.iter().skip(start).enumerate() {
-                let y = rect.y + pad_y + row_offset as u16;
-                if y >= rect.y + rect.h {
+            let line = truncate_to_width(line, intro_w, policy);
+            let y = rect.inner_y() + row as u16;
+            grid.put_str(rect.x + 3, y, intro_w, &line, policy, style);
+        }
+        let col_w = rect.w / sheet.columns.len() as u16;
+        for (c, column) in sheet.columns.iter().enumerate() {
+            let x = rect.x + 3 + c as u16 * col_w;
+            let x_end = (rect.x + (c as u16 + 1) * col_w).min(rect.x + rect.w);
+            for (i, entry) in column.iter().enumerate() {
+                let Some(row) = (i + INTRO_ROWS).checked_sub(self.scroll) else {
+                    continue;
+                };
+                if row >= rect.inner_h() as usize {
                     break;
                 }
-                grid.put_str(kx, y, 5, k, policy, key_style);
-                let dw = (rect.x + rect.w).saturating_sub(dx + 1);
-                if dw > 0 {
-                    grid.put_str(dx, y, dw, d, policy, desc_style);
-                }
+                let Some((key, desc)) = entry else { continue };
+                let y = rect.inner_y() + row as u16;
+                grid.put_str(x, y, x_end.saturating_sub(x), key, policy, key_style);
+                let dx = x + KEY_COLS;
+                grid.put_str(dx, y, x_end.saturating_sub(dx), desc, policy, desc_style);
             }
         }
     }
@@ -233,177 +239,75 @@ impl HelpState {
 mod tests {
     use super::*;
     use crate::term::grid::FrameRenderer;
-    use crossterm::event::KeyCode;
     use std::num::NonZeroU16;
 
-    #[test]
-    fn help_card_is_borderless_minimal_dynamic_and_closes_on_any_key() {
-        let policy = WidthPolicy::narrow();
-        let palette = Palette::fallback();
-        let mut help = HelpState::default();
-        help.open();
-
-        let mut renderer = FrameRenderer::new(80, 24);
-        help.paint(renderer.grid_mut(), ReadingMode::Paged, &policy, &palette);
+    fn render(help: &HelpState, cols: u16, rows: u16) -> String {
+        let mut renderer = FrameRenderer::new(cols, rows);
+        help.paint(
+            renderer.grid_mut(),
+            &WidthPolicy::narrow(),
+            &Palette::fallback(),
+        );
         let (bytes, _) = renderer.encode_frame();
         let mut vt = vt100::Parser::new(
-            NonZeroU16::new(24).unwrap(),
-            NonZeroU16::new(80).unwrap(),
+            NonZeroU16::new(rows).unwrap(),
+            NonZeroU16::new(cols).unwrap(),
             0,
         );
         vt.process(bytes);
-        let screen = vt.screen().contents();
+        vt.screen().contents()
+    }
 
-        for required in [
-            "Space", "Next", "←", "Prev", "m", "Scroll", "Drag", "Copy", "Tab", "TOC", "i",
-            "Notes", ",", "Prefs", "q", "Quit",
-        ] {
-            assert!(
-                screen.contains(required),
-                "help missing `{required}`:\n{screen}"
-            );
-        }
-        for forbidden in ["┌", "┐", "└", "┘", "│", "─", "Help", "Esc", "PgDn", "Ctrl"] {
-            assert!(
-                !screen.contains(forbidden),
-                "help must not contain `{forbidden}`:\n{screen}"
-            );
-        }
-
-        renderer.grid_mut().clear();
-        help.paint(renderer.grid_mut(), ReadingMode::Scroll, &policy, &palette);
-        let (bytes2, _) = renderer.encode_frame();
-        vt.process(bytes2);
-        let screen_scroll = vt.screen().contents();
-        assert!(screen_scroll.contains("Paged"));
-        assert!(!screen_scroll.contains("Scroll"));
-
-        let osc_palette = Palette::from_fg_bg(
-            crate::term::probe::Rgb {
-                r: 220,
-                g: 225,
-                b: 235,
-            },
-            crate::term::probe::Rgb {
-                r: 22,
-                g: 27,
-                b: 32,
-            },
-        );
-        for (cols, rows) in [(62u16, 46u16), (120, 40), (200, 50)] {
-            let r = HelpState::rect(cols, rows);
-            assert_eq!((r.w, r.h), (32, 6));
-            let mut rend = FrameRenderer::new(cols, rows);
-            help.paint(rend.grid_mut(), ReadingMode::Paged, &policy, &osc_palette);
-            let (b, _) = rend.encode_frame();
-            let mut v = vt100::Parser::new(
-                NonZeroU16::new(rows).unwrap(),
-                NonZeroU16::new(cols).unwrap(),
-                0,
-            );
-            v.process(b);
-            let row1_y = r.y + 1;
-            let row2_y = r.y + 2;
-            assert!(
-                v.screen()
-                    .cell(row1_y, r.x + 2)
-                    .unwrap()
-                    .contents()
-                    .trim()
-                    .is_empty()
-            );
-            assert_eq!(v.screen().cell(row1_y, r.x + 3).unwrap().contents(), "S");
-            assert_eq!(v.screen().cell(row2_y, r.x + 28).unwrap().contents(), "s");
-            assert!(
-                v.screen()
-                    .cell(row2_y, r.x + 29)
-                    .unwrap()
-                    .contents()
-                    .trim()
-                    .is_empty()
-            );
-            assert!(
-                v.screen()
-                    .cell(row2_y, r.x + 30)
-                    .unwrap()
-                    .contents()
-                    .trim()
-                    .is_empty()
-            );
-            assert!(
-                v.screen()
-                    .cell(row2_y, r.x + 31)
-                    .unwrap()
-                    .contents()
-                    .trim()
-                    .is_empty()
-            );
-        }
-
-        {
-            let mut rend24 = FrameRenderer::new(24, 6);
-            rend24.grid_mut().put_str(
-                0,
-                0,
-                24,
-                "Long book title text……",
-                &policy,
-                crate::term::grid::CellStyle::default(),
-            );
-            rend24.grid_mut().put_str(
-                21,
-                5,
-                3,
-                "0%",
-                &policy,
-                crate::term::grid::CellStyle::default(),
-            );
-            help.paint(rend24.grid_mut(), ReadingMode::Paged, &policy, &palette);
-            let (b24, _) = rend24.encode_frame();
-            let mut v24 =
-                vt100::Parser::new(NonZeroU16::new(6).unwrap(), NonZeroU16::new(24).unwrap(), 0);
-            v24.process(b24);
-            let s24 = v24.screen().contents();
-            for req in [
-                "Space", "Next", "Tab", "TOC", "←", "Prev", "i", "Notes", "m", "Scroll", ",",
-                "Prefs", "Drag", "Copy", "q", "Quit",
-            ] {
-                assert!(s24.contains(req), "24x6 help missing `{req}`:\n{s24}");
+    #[test]
+    fn standard_terminal_shows_every_shortcut_at_once() {
+        let mut help = HelpState::default();
+        help.open();
+        assert_eq!(HelpState::max_scroll(80, 24, false), 0);
+        let screen = render(&help, 80, 24);
+        for group in [MOVE, FIND, MARK, LOOK_TEXT] {
+            for (key, desc, _) in group {
+                assert!(screen.contains(key), "missing key `{key}`:\n{screen}");
+                assert!(screen.contains(desc), "missing `{desc}`:\n{screen}");
             }
-            assert!(!s24.contains('…'), "24x6 help must not bleed `…`:\n{s24}");
-            assert!(!s24.contains('%'), "24x6 help must not bleed `%`:\n{s24}");
-            assert!(
-                v24.screen().cell(0, 0).unwrap().inverse(),
-                "fallback palette help card must render with visible SGR 7 reverse surface"
-            );
         }
+    }
 
-        {
-            help.open();
-            assert_eq!(
-                help.handle_key(KeyEvent::from(KeyCode::Char('j')), 20, 5),
-                HelpAction::Redraw
-            );
-            assert_eq!(help.scroll, 1);
-            assert_eq!(
-                help.handle_key(KeyEvent::from(KeyCode::Esc), 20, 5),
-                HelpAction::Closed
-            );
-        }
-
-        for code in [
-            KeyCode::Char(' '),
-            KeyCode::Char('a'),
-            KeyCode::Char('q'),
-            KeyCode::Esc,
-            KeyCode::Char('?'),
+    #[test]
+    fn chinese_help_introduces_itself_and_localizes_every_entry() {
+        crate::i18n::set_language(crate::i18n::Language::Chinese);
+        let mut help = HelpState {
+            intro: vec!["epubview".into(), "安静读书".into(), "晚上好".into()],
+            ..Default::default()
+        };
+        help.open();
+        let screen = render(&help, 80, 24);
+        for want in [
+            "epubview",
+            "安静读书",
+            "晚上好",
+            "空格",
+            "全书搜索",
+            "写想法",
         ] {
-            help.open();
-            assert_eq!(
-                help.handle_key(KeyEvent::from(code), 80, 24),
-                HelpAction::Closed
-            );
-            assert!(!help.is_open);
+            assert!(screen.contains(want), "missing `{want}`:\n{screen}");
         }
+        assert!(!screen.contains("Search"));
+    }
+
+    #[test]
+    fn small_terminal_scrolls_to_the_last_entry_and_other_keys_close() {
+        let (cols, rows) = (40, 12);
+        let mut help = HelpState::default();
+        help.open();
+        assert!(!render(&help, cols, rows).contains("Close, quit"));
+        while help.handle_key(KeyEvent::from(KeyCode::Char('j')), cols, rows) == HelpAction::Redraw
+        {
+        }
+        assert!(render(&help, cols, rows).contains("Close, quit"));
+        assert_eq!(
+            help.handle_key(KeyEvent::from(KeyCode::Esc), cols, rows),
+            HelpAction::Closed
+        );
+        assert!(!help.is_open);
     }
 }

@@ -1,3 +1,4 @@
+use crate::annotations::ResolvedHighlight;
 use crate::term::grid::{CellAttrs, CellStyle};
 use crate::term::probe::{ProbeResult, Rgb};
 
@@ -100,6 +101,23 @@ impl Palette {
         palette
     }
 
+    /// Paint for an annotation or, in neutral tones, for a search match.
+    pub fn paint_for(&self, hl: &ResolvedHighlight) -> HighlightPalette {
+        match hl.search_state() {
+            None => self.highlights[hl.color.index()],
+            Some(current) => HighlightPalette {
+                bg: if current {
+                    self.selection_copy_flash_bg
+                } else {
+                    self.selection_bg
+                },
+                flash_bg: self.selection_copy_flash_bg,
+                flash_reverse: self.selection_reverse,
+                dot_fg: Color::Default,
+            },
+        }
+    }
+
     pub fn derive_highlights(bg: Option<Rgb>, osc4: [Option<Rgb>; 4]) -> [HighlightPalette; 4] {
         let mut out = Self::fallback_highlights();
         for i in 0..4 {
@@ -184,12 +202,14 @@ impl Palette {
                 fg: Color::Default,
                 bg: Color::Default,
                 attrs: CellAttrs::REVERSE,
+                ..CellStyle::default()
             }
         } else {
             CellStyle {
                 fg: Color::Default,
                 bg,
                 attrs: CellAttrs::NONE,
+                ..CellStyle::default()
             }
         }
     }
@@ -201,6 +221,7 @@ impl Palette {
                 fg: Color::Default,
                 bg: Color::Default,
                 attrs: CellAttrs::REVERSE.union(CellAttrs::DIM),
+                ..CellStyle::default()
             }
         } else {
             CellStyle {
@@ -211,6 +232,7 @@ impl Palette {
                 } else {
                     CellAttrs::NONE
                 },
+                ..CellStyle::default()
             }
         }
     }
@@ -222,6 +244,7 @@ impl Palette {
                 fg: Color::Default,
                 bg: Color::Default,
                 attrs: CellAttrs::REVERSE.union(CellAttrs::DIM),
+                ..CellStyle::default()
             }
         } else {
             CellStyle {
@@ -232,6 +255,7 @@ impl Palette {
                 } else {
                     CellAttrs::NONE
                 },
+                ..CellStyle::default()
             }
         }
     }
@@ -254,6 +278,7 @@ impl Palette {
                 bg
             },
             attrs,
+            ..CellStyle::default()
         }
     }
 
@@ -264,18 +289,21 @@ impl Palette {
                 fg: Color::Default,
                 bg: Color::Default,
                 attrs: CellAttrs::BOLD,
+                ..CellStyle::default()
             }
         } else if self.toc_cursor_reverse {
             CellStyle {
                 fg: Color::Default,
                 bg: Color::Default,
                 attrs: CellAttrs::REVERSE,
+                ..CellStyle::default()
             }
         } else {
             CellStyle {
                 fg: Color::Default,
                 bg: self.toc_cursor_bg,
                 attrs: CellAttrs::NONE,
+                ..CellStyle::default()
             }
         }
     }

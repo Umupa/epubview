@@ -1,11 +1,13 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::annotations::{Annotation, HighlightColor, TextPos};
+use crate::annotations::{Annotation, HighlightColor, HighlightStyle, TextPos};
+use crate::i18n::tr;
 use crate::layout::WidthPolicy;
 use crate::term::grid::{CellAttrs, CellGrid, CellStyle};
-use crate::term::palette::{Color, Palette};
+use crate::term::palette::{Color, HighlightPalette, Palette};
 use crate::ui::truncate_to_width;
+use crate::viewport::ReadingAnchor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rect {
@@ -37,6 +39,7 @@ pub enum PopoverHitAction {
     Copy,
     Delete,
     PickColor(HighlightColor),
+    PickStyle(HighlightStyle),
     InsideBox,
 }
 
@@ -44,6 +47,8 @@ pub enum PopoverHitAction {
 pub struct PopoverHitMap {
     pub outer: Rect,
     pub items: Vec<(Rect, PopoverHitAction)>,
+    /// Text caret cell, for placing the terminal cursor (and with it the IME window).
+    pub caret: Option<(u16, u16)>,
 }
 
 impl PopoverHitMap {
@@ -93,7 +98,14 @@ pub enum NoteKeyResult {
 pub enum PopoverState {
     None,
     Selection,
-    Highlight { ann_id: String },
+    Highlight {
+        ann_id: String,
+    },
+    /// Note text for the selected link, and where it lives if it has a place in the book.
+    Footnote {
+        text: String,
+        source: Option<ReadingAnchor>,
+    },
     NoteEditor(NoteEditor),
 }
 
@@ -238,7 +250,8 @@ impl NoteEditor {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
 
         match key.code {
-            KeyCode::Esc => NoteKeyResult::Cancel,
+            // Leaving must not lose what was typed; Ctrl-C discards.
+            KeyCode::Esc => NoteKeyResult::Save,
             KeyCode::Enter if shift || alt => {
                 self.insert_char('\n');
                 NoteKeyResult::Continue
@@ -424,109 +437,175 @@ pub fn place_popover(anchor: AnchorRect, w: u16, h: u16, min_x: u16, cols: u16, 
     }
 }
 
+/// The `A` that stands for a highlight style, drawn in that style.
+pub fn style_sample(style: HighlightStyle, base: CellStyle, paint: &HighlightPalette) -> CellStyle {
+    let mut out = base;
+    match style {
+        HighlightStyle::Marker => {
+            out.bg = paint.bg;
+            out.attrs = CellAttrs::NONE;
+            out.fg = Color::Default;
+        }
+        HighlightStyle::Wave => {
+            out.attrs = out.attrs.union(CellAttrs::UNDERCURL);
+            out.underline = paint.dot_fg;
+        }
+        HighlightStyle::Line => {
+            out.attrs = out.attrs.union(CellAttrs::UNDERLINE);
+            out.underline = paint.dot_fg;
+        }
+    }
+    out
+}
+
+struct PillButton {
+    glyph: &'static str,
+    style: CellStyle,
+    action: PopoverHitAction,
+    group_start: bool,
+}
+
+/// One row of buttons: colors, styles, then actions. `current` marks an existing highlight.
+#[allow(clippy::too_many_arguments)]
+fn paint_pill(
+    grid: &mut CellGrid,
+    policy: &WidthPolicy,
+    palette: &Palette,
+    anchor: AnchorRect,
+    min_x: u16,
+    current: Option<(HighlightColor, HighlightStyle)>,
+    default_color: HighlightColor,
+    actions: &[(&'static str, PopoverHitAction)],
+    note: Option<&str>,
+) -> PopoverHitMap {
+    let bg = palette.surface_elevated_bg;
+    let text = palette.text_on(bg);
+    let muted = palette.muted_on(bg);
+    let mut buttons = Vec::with_capacity(10);
+    for (i, color) in HighlightColor::ALL.into_iter().enumerate() {
+        let on = current.is_some_and(|(c, _)| c == color);
+        buttons.push(PillButton {
+            glyph: if on { "◉" } else { "●" },
+            style: palette.dot_on(palette.highlights[color.index()].dot_fg, bg, on),
+            action: PopoverHitAction::PickColor(color),
+            group_start: i == 0,
+        });
+    }
+    let sample_color = current.map_or(default_color, |(c, _)| c);
+    let paint = &palette.highlights[sample_color.index()];
+    for (i, style) in HighlightStyle::ALL.into_iter().enumerate() {
+        let on = current.is_none_or(|(_, s)| s == style);
+        buttons.push(PillButton {
+            glyph: "A",
+            style: style_sample(style, if on { text } else { muted }, paint),
+            action: PopoverHitAction::PickStyle(style),
+            group_start: i == 0,
+        });
+    }
+    for (i, (glyph, action)) in actions.iter().enumerate() {
+        buttons.push(PillButton {
+            glyph,
+            style: text,
+            action: action.clone(),
+            group_start: i == 0,
+        });
+    }
+
+    let width_of = |b: &PillButton| policy.str_width(b.glyph).max(1) as u16;
+    let gap_of = |i: usize, b: &PillButton| match (i, b.group_start) {
+        (0, _) => 0,
+        (_, true) => 4,
+        _ => 2,
+    };
+    let pill_w = 4 + buttons
+        .iter()
+        .enumerate()
+        .map(|(i, b)| gap_of(i, b) + width_of(b))
+        .sum::<u16>();
+
+    let max_note_w = 48.min(grid.cols().saturating_sub(min_x)).saturating_sub(4);
+    let note_lines = note
+        .map(|n| wrap_to_width(n, max_note_w.max(pill_w - 4), 6, policy))
+        .unwrap_or_default();
+    let note_w = note_lines
+        .iter()
+        .map(|l| policy.str_width(l) as u16)
+        .max()
+        .unwrap_or(0);
+    let outer = place_popover(
+        anchor,
+        pill_w.max(note_w + 4),
+        1 + note_lines.len() as u16,
+        min_x,
+        grid.cols(),
+        grid.rows(),
+    );
+    grid.fill_rect(outer.x, outer.y, outer.w, outer.h, text);
+
+    let mut hits = PopoverHitMap {
+        outer,
+        items: Vec::with_capacity(buttons.len()),
+        caret: None,
+    };
+    let max_x = outer.x + outer.w;
+    let mut x = outer.x + 2;
+    for (i, b) in buttons.into_iter().enumerate() {
+        let w = width_of(&b);
+        x += gap_of(i, &b);
+        if x + w > max_x {
+            break;
+        }
+        grid.put_str(x, outer.y, w, b.glyph, policy, b.style);
+        let hit_x = x.saturating_sub(1).max(outer.x);
+        hits.items.push((
+            Rect {
+                x: hit_x,
+                y: outer.y,
+                w: (x + w + 1).min(max_x) - hit_x,
+                h: 1,
+            },
+            b.action,
+        ));
+        x += w;
+    }
+    for (i, line) in note_lines.iter().enumerate() {
+        let y = outer.y + 1 + i as u16;
+        if y < outer.y + outer.h {
+            grid.put_str(
+                outer.x + 2,
+                y,
+                outer.w.saturating_sub(4),
+                line,
+                policy,
+                muted,
+            );
+        }
+    }
+    hits
+}
+
 pub fn paint_selection_popover(
     grid: &mut CellGrid,
     policy: &WidthPolicy,
     palette: &Palette,
     anchor: AnchorRect,
     min_x: u16,
-    show_copy: bool,
+    default_color: HighlightColor,
 ) -> PopoverHitMap {
-    let cols = grid.cols();
-    let rows = grid.rows();
-    let dot_w = policy.grapheme_width("●").max(1) as u16;
-    let note_w = policy.grapheme_width("✎").max(1) as u16;
-    let copy_w = if show_copy {
-        policy.str_width("Copy") as u16
-    } else {
-        0
-    };
-
-    let dots_w = dot_w * 4 + 2 * 3;
-    let mut total_w = 2 + dots_w + 3 + note_w + 2;
-    if show_copy {
-        total_w += 3 + copy_w;
-    }
-
-    let outer = place_popover(anchor, total_w, 1, min_x, cols, rows);
-    let bg = palette.surface_elevated_bg;
-    let text_style = palette.text_on(bg);
-    grid.fill_rect(outer.x, outer.y, outer.w, outer.h, text_style);
-
-    let mut hit_map = PopoverHitMap {
-        outer,
-        items: Vec::with_capacity(if show_copy { 6 } else { 5 }),
-    };
-    if outer.w < 6 || outer.h == 0 {
-        return hit_map;
-    }
-
-    let y = outer.y;
-    let max_x = outer.x + outer.w;
-    let mut x = outer.x + 2;
-
-    for (i, color) in HighlightColor::ALL.into_iter().enumerate() {
-        if i > 0 {
-            x = x.saturating_add(2);
-        }
-        if x + dot_w > max_x {
-            break;
-        }
-        let hp = palette.highlights[color.index()];
-        let dot_style = palette.dot_on(hp.dot_fg, bg, false);
-        grid.put_grapheme(x, y, "●", dot_w as u8, dot_style);
-        let hit_x = x.saturating_sub(1).max(outer.x);
-        let hit_end = (x + dot_w + 1).min(max_x);
-        hit_map.items.push((
-            Rect {
-                x: hit_x,
-                y,
-                w: hit_end.saturating_sub(hit_x),
-                h: 1,
-            },
-            PopoverHitAction::PickColor(color),
-        ));
-        x += dot_w;
-    }
-
-    x = x.saturating_add(3);
-    if x + note_w <= max_x {
-        grid.put_grapheme(x, y, "✎", note_w as u8, text_style);
-        let hit_x = x.saturating_sub(1).max(outer.x);
-        let hit_end = (x + note_w + 1).min(max_x);
-        hit_map.items.push((
-            Rect {
-                x: hit_x,
-                y,
-                w: hit_end.saturating_sub(hit_x),
-                h: 1,
-            },
-            PopoverHitAction::Note,
-        ));
-        x += note_w;
-    }
-
-    if show_copy {
-        x = x.saturating_add(3);
-        if x < max_x {
-            let written = grid.put_str(x, y, max_x.saturating_sub(x), "Copy", policy, text_style);
-            if written > 0 {
-                let hit_x = x.saturating_sub(1).max(outer.x);
-                let hit_end = (x + written + 1).min(max_x);
-                hit_map.items.push((
-                    Rect {
-                        x: hit_x,
-                        y,
-                        w: hit_end.saturating_sub(hit_x),
-                        h: 1,
-                    },
-                    PopoverHitAction::Copy,
-                ));
-            }
-        }
-    }
-
-    hit_map
+    paint_pill(
+        grid,
+        policy,
+        palette,
+        anchor,
+        min_x,
+        None,
+        default_color,
+        &[
+            ("✎", PopoverHitAction::Note),
+            (tr("Copy", "复制"), PopoverHitAction::Copy),
+        ],
+        None,
+    )
 }
 
 pub fn paint_highlight_popover(
@@ -537,130 +616,97 @@ pub fn paint_highlight_popover(
     anchor: AnchorRect,
     min_x: u16,
 ) -> PopoverHitMap {
-    let cols = grid.cols();
-    let rows = grid.rows();
-    let dot_w = policy.grapheme_width("●").max(1) as u16;
-    let active_w = policy.grapheme_width("◉").max(1) as u16;
-    let slot_w = dot_w.max(active_w);
-    let note_w = policy.grapheme_width("✎").max(1) as u16;
-    let del_w = policy.grapheme_width("✕").max(1) as u16;
+    let note = ann.note.trim();
+    paint_pill(
+        grid,
+        policy,
+        palette,
+        anchor,
+        min_x,
+        Some((ann.color, ann.style)),
+        ann.color,
+        &[
+            ("✎", PopoverHitAction::Note),
+            ("✕", PopoverHitAction::Delete),
+        ],
+        (!note.is_empty()).then_some(note),
+    )
+}
 
-    let pill_w = 2 + slot_w * 4 + 2 * 3 + 3 + note_w + 3 + del_w + 2;
-
-    let note_preview = ann
-        .note
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .map(str::trim);
-    let has_preview = note_preview.is_some() && rows >= 4;
-    let outer_h = if has_preview { 2 } else { 1 };
-    let outer_w = if let Some(preview) = note_preview
-        && has_preview
-    {
-        let preview_w = (policy.str_width(preview) as u16 + 4).min(40);
-        pill_w.max(preview_w)
-    } else {
-        pill_w
-    };
-
-    let outer = place_popover(anchor, outer_w, outer_h, min_x, cols, rows);
-    let bg = palette.surface_elevated_bg;
-    let text_style = palette.text_on(bg);
-    let muted_style = palette.muted_on(bg);
-    grid.fill_rect(outer.x, outer.y, outer.w, outer.h, text_style);
-
-    let mut hit_map = PopoverHitMap {
+pub fn paint_footnote(
+    grid: &mut CellGrid,
+    policy: &WidthPolicy,
+    palette: &Palette,
+    text: &str,
+    anchor: AnchorRect,
+    min_x: u16,
+) -> PopoverHitMap {
+    let (cols, rows) = (grid.cols(), grid.rows());
+    let max_w = 60.min(cols.saturating_sub(min_x)).saturating_sub(6).max(8);
+    let max_lines = (rows as usize / 2).clamp(1, 12);
+    let lines = wrap_to_width(text, max_w, max_lines, policy);
+    let w = lines
+        .iter()
+        .map(|l| policy.str_width(l) as u16)
+        .max()
+        .unwrap_or(0);
+    let outer = place_popover(anchor, w + 6, lines.len() as u16 + 2, min_x, cols, rows);
+    let style = palette.text_on(palette.surface_elevated_bg);
+    grid.fill_rect(outer.x, outer.y, outer.w, outer.h, style);
+    for (i, line) in lines.iter().enumerate() {
+        let y = outer.y + 1 + i as u16;
+        if y < outer.y + outer.h {
+            grid.put_str(
+                outer.x + 3,
+                y,
+                outer.w.saturating_sub(4),
+                line,
+                policy,
+                style,
+            );
+        }
+    }
+    PopoverHitMap {
         outer,
-        items: Vec::with_capacity(6),
-    };
-    if outer.w < 6 || outer.h == 0 {
-        return hit_map;
+        items: Vec::new(),
+        caret: None,
     }
+}
 
-    let y = outer.y;
-    let max_x = outer.x + outer.w;
-    let mut x = outer.x + 2;
-
-    for (i, color) in HighlightColor::ALL.into_iter().enumerate() {
-        if i > 0 {
-            x = x.saturating_add(2);
+/// Wraps at grapheme boundaries; the last kept line ends in an ellipsis when text is cut.
+fn wrap_to_width(text: &str, max_w: u16, max_lines: usize, policy: &WidthPolicy) -> Vec<String> {
+    let mut lines = Vec::new();
+    for para in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut line = String::new();
+        let mut used = 0u16;
+        for g in para.graphemes(true) {
+            let w = policy.grapheme_width(g) as u16;
+            if used + w > max_w && !line.is_empty() {
+                // Latin words move down whole.
+                let split = line
+                    .rfind(' ')
+                    .filter(|_| g.is_ascii() && g != " " && !line.ends_with(' '))
+                    .filter(|i| line[*i..].is_ascii());
+                let rest = split.map(|i| line.split_off(i + 1)).unwrap_or_default();
+                lines.push(std::mem::take(&mut line));
+                used = policy.str_width(&rest) as u16;
+                line = rest;
+            }
+            line.push_str(g);
+            used += w;
         }
-        if x + slot_w > max_x {
-            break;
+        lines.push(line);
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            *last = truncate_to_width(&format!("{last}  …"), max_w, policy);
+            if !last.ends_with('…') {
+                last.push('…');
+            }
         }
-        let is_selected = color == ann.color;
-        let hp = palette.highlights[color.index()];
-        let dot_style = palette.dot_on(hp.dot_fg, bg, is_selected);
-        let (glyph, gw) = if is_selected {
-            ("◉", active_w as u8)
-        } else {
-            ("●", dot_w as u8)
-        };
-        grid.put_grapheme(x, y, glyph, gw, dot_style);
-        let hit_x = x.saturating_sub(1).max(outer.x);
-        let hit_end = (x + slot_w + 1).min(max_x);
-        hit_map.items.push((
-            Rect {
-                x: hit_x,
-                y,
-                w: hit_end.saturating_sub(hit_x),
-                h: 1,
-            },
-            PopoverHitAction::PickColor(color),
-        ));
-        x += slot_w;
     }
-
-    x = x.saturating_add(3);
-    if x + note_w <= max_x {
-        grid.put_grapheme(x, y, "✎", note_w as u8, text_style);
-        let hit_x = x.saturating_sub(1).max(outer.x);
-        let hit_end = (x + note_w + 1).min(max_x);
-        hit_map.items.push((
-            Rect {
-                x: hit_x,
-                y,
-                w: hit_end.saturating_sub(hit_x),
-                h: 1,
-            },
-            PopoverHitAction::Note,
-        ));
-        x += note_w;
-    }
-
-    x = x.saturating_add(3);
-    if x + del_w <= max_x {
-        grid.put_grapheme(x, y, "✕", del_w as u8, muted_style);
-        let hit_x = x.saturating_sub(1).max(outer.x);
-        let hit_end = (x + del_w + 1).min(max_x);
-        hit_map.items.push((
-            Rect {
-                x: hit_x,
-                y,
-                w: hit_end.saturating_sub(hit_x),
-                h: 1,
-            },
-            PopoverHitAction::Delete,
-        ));
-    }
-
-    if has_preview
-        && outer.h >= 2
-        && let Some(preview) = note_preview
-    {
-        let avail = outer.w.saturating_sub(4);
-        let truncated = truncate_to_width(preview, avail, policy);
-        grid.put_str(
-            outer.x + 2,
-            outer.y + 1,
-            avail,
-            &truncated,
-            policy,
-            muted_style,
-        );
-    }
-
-    hit_map
+    lines
 }
 
 pub fn note_editor_inner_width(cols: u16, min_x: u16) -> u16 {
@@ -731,6 +777,7 @@ pub fn paint_note_editor(
         editor.scroll_row = cur_row + 1 - visible_input_rows;
     }
 
+    let mut caret = None;
     for r in 0..visible_input_rows {
         let y = cur_y + r as u16;
         if y >= outer.y + outer.h {
@@ -743,17 +790,20 @@ pub fn paint_note_editor(
         }
         if line_idx == cur_row {
             let cx = inner_x + cur_col.min(inner_w.saturating_sub(1));
+            caret = Some((cx, y));
             let cursor_style = if palette.surface_reverse {
                 CellStyle {
                     fg: Color::Default,
                     bg: Color::Default,
                     attrs: CellAttrs::NONE,
+                    ..CellStyle::default()
                 }
             } else {
                 CellStyle {
                     fg: Color::Default,
                     bg,
                     attrs: CellAttrs::REVERSE,
+                    ..CellStyle::default()
                 }
             };
             let under_glyph = editor.text[editor.cursor_byte..]
@@ -779,6 +829,7 @@ pub fn paint_note_editor(
     PopoverHitMap {
         outer,
         items: Vec::new(),
+        caret,
     }
 }
 
@@ -939,7 +990,7 @@ mod tests {
         );
         assert_eq!(
             ed.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 20, &policy),
-            NoteKeyResult::Cancel
+            NoteKeyResult::Save
         );
     }
 
@@ -958,11 +1009,17 @@ mod tests {
         };
 
         let mut renderer = FrameRenderer::new(100, 30);
-        let sel_hits =
-            paint_selection_popover(renderer.grid_mut(), &policy, &palette, anchor, 0, false);
+        let sel_hits = paint_selection_popover(
+            renderer.grid_mut(),
+            &policy,
+            &palette,
+            anchor,
+            0,
+            HighlightColor::Yellow,
+        );
         assert_eq!(sel_hits.outer.h, 1);
         assert_eq!(sel_hits.outer.y, 9);
-        assert_eq!(sel_hits.items.len(), 5);
+        assert_eq!(sel_hits.items.len(), 9);
         assert_eq!(
             sel_hits.hit_test(sel_hits.items[0].0.x + 1, sel_hits.items[0].0.y),
             Some(PopoverHitAction::PickColor(HighlightColor::Yellow))
@@ -972,7 +1029,7 @@ mod tests {
             Some(PopoverHitAction::PickColor(HighlightColor::Blue))
         );
         assert_eq!(
-            sel_hits.hit_test(sel_hits.items[4].0.x + 1, sel_hits.items[4].0.y),
+            sel_hits.hit_test(sel_hits.items[7].0.x + 1, sel_hits.items[7].0.y),
             Some(PopoverHitAction::Note)
         );
         let (b1, _) = renderer.encode_frame();
@@ -988,23 +1045,23 @@ mod tests {
             assert!(
                 vt.screen()
                     .cell(sel_hits.outer.y, x)
-                    .map(|c| c.inverse())
-                    .unwrap_or(false),
+                    .is_some_and(|c| c.inverse() || c.contents() == "A"),
                 "fallback selection pill col {x} must carry SGR 7 reverse surface"
             );
         }
-        for forbidden in ["┌", "┐", "└", "┘", "│", "─", "Highlight", "Copy"] {
+        for forbidden in ["┌", "┐", "└", "┘", "│", "─", "Highlight"] {
             assert!(
                 !screen_sel.contains(forbidden),
                 "selection pill must not contain `{forbidden}`:\n{screen_sel}"
             );
         }
 
-        let mut grid2 = CellGrid::new(100, 30);
-        let sel_copy_hits = paint_selection_popover(&mut grid2, &policy, &palette, anchor, 0, true);
-        assert_eq!(sel_copy_hits.items.len(), 6);
         assert_eq!(
-            sel_copy_hits.hit_test(sel_copy_hits.items[5].0.x + 1, sel_copy_hits.items[5].0.y),
+            sel_hits.hit_test(sel_hits.items[5].0.x + 1, sel_hits.items[5].0.y),
+            Some(PopoverHitAction::PickStyle(HighlightStyle::Wave))
+        );
+        assert_eq!(
+            sel_hits.hit_test(sel_hits.items[8].0.x + 1, sel_hits.items[8].0.y),
             Some(PopoverHitAction::Copy)
         );
 
@@ -1015,6 +1072,7 @@ mod tests {
             end: TextPos { block: 0, byte: 6 },
             text: "excerpt".into(),
             color: HighlightColor::Green,
+            style: Default::default(),
             note: "My note".into(),
             created: "2026-12-21T06:00:00Z".into(),
             updated: "2026-12-21T06:00:00Z".into(),
@@ -1023,14 +1081,14 @@ mod tests {
         renderer.grid_mut().clear();
         let hl_hits =
             paint_highlight_popover(renderer.grid_mut(), &policy, &palette, &ann, anchor, 0);
-        assert_eq!(hl_hits.items.len(), 6);
+        assert_eq!(hl_hits.items.len(), 9);
         assert_eq!(hl_hits.outer.h, 2);
         assert_eq!(
             hl_hits.hit_test(hl_hits.items[2].0.x + 1, hl_hits.items[2].0.y),
             Some(PopoverHitAction::PickColor(HighlightColor::Blue))
         );
         assert_eq!(
-            hl_hits.hit_test(hl_hits.items[5].0.x + 1, hl_hits.items[5].0.y),
+            hl_hits.hit_test(hl_hits.items[8].0.x + 1, hl_hits.items[8].0.y),
             Some(PopoverHitAction::Delete)
         );
         let (b2, _) = renderer.encode_frame();
@@ -1043,7 +1101,7 @@ mod tests {
                 let cell = vt.screen().cell(y, x).unwrap();
                 if !cell.is_wide_continuation() {
                     assert!(
-                        cell.inverse(),
+                        cell.inverse() || cell.contents() == "A",
                         "fallback highlight pill ({x},{y}) `{}` must carry SGR 7 reverse surface",
                         cell.contents()
                     );

@@ -233,6 +233,65 @@ pub fn word_bounds_at(
     ((b_start + left) as u32, (b_start + right) as u32)
 }
 
+/// Sentence ranges of a block, in document bytes. Closing quotes stay with their sentence.
+pub fn sentence_ranges(doc: &ChapterDoc, block_idx: usize) -> Vec<(u32, u32)> {
+    let Some(block) = doc.blocks.get(block_idx) else {
+        return Vec::new();
+    };
+    let base = block.text_range.start;
+    let text = doc.block_text(block_idx);
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut push = |from: usize, to: usize| {
+        let seg = &text[from..to];
+        let lead = seg.len() - seg.trim_start().len();
+        let len = seg.trim().len();
+        if len > 0 {
+            let s = base + (from + lead) as u32;
+            out.push((s, s + len as u32));
+        }
+    };
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let mut end = i + c.len_utf8();
+        let ends = match c {
+            '。' | '！' | '？' | '；' | '…' | '\n' => true,
+            '.' | '!' | '?' => chars.peek().is_none_or(|(_, n)| {
+                n.is_whitespace() || matches!(n, '"' | '\'' | ')' | '”' | '’')
+            }),
+            _ => false,
+        };
+        if !ends {
+            continue;
+        }
+        while let Some(&(j, n)) = chars.peek() {
+            if !matches!(
+                n,
+                '。' | '！'
+                    | '？'
+                    | '…'
+                    | '”'
+                    | '’'
+                    | '」'
+                    | '』'
+                    | '）'
+                    | '》'
+                    | '"'
+                    | '\''
+                    | ')'
+            ) {
+                break;
+            }
+            end = j + n.len_utf8();
+            chars.next();
+        }
+        push(start, end);
+        start = end;
+    }
+    push(start, text.len());
+    out
+}
+
 pub fn paragraph_bounds(doc: &ChapterDoc, block_idx: u32) -> Option<(u32, u32)> {
     let block = doc.blocks.get(block_idx as usize)?;
     if block.text_range.start < block.text_range.end {
@@ -341,6 +400,33 @@ mod tests {
             self.entries.push(text.to_owned());
             Ok(())
         }
+    }
+
+    #[test]
+    fn sentences_keep_closing_quotes_and_do_not_split_decimals() {
+        let html =
+            "<html><body><p>他说：“走吧。”然后走了！增长 3.5 倍。Done. Next</p></body></html>";
+        let doc = crate::doc::html::parse_chapter_html(
+            0,
+            "",
+            "",
+            html.as_bytes(),
+            &crate::doc::css::CssSheet::new(),
+        );
+        let got: Vec<&str> = sentence_ranges(&doc, 0)
+            .into_iter()
+            .map(|(s, e)| &doc.text[s as usize..e as usize])
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "他说：“走吧。”",
+                "然后走了！",
+                "增长 3.5 倍。",
+                "Done.",
+                "Next"
+            ]
+        );
     }
 
     #[test]

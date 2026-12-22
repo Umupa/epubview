@@ -1,5 +1,6 @@
 pub mod annotation_list;
 pub mod help;
+pub mod picker;
 pub mod popover;
 pub mod settings_ui;
 pub mod toast;
@@ -11,7 +12,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::layout::WidthPolicy;
 use crate::term::grid::{CellGrid, CellStyle};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OverlayRect {
     pub x: u16,
     pub y: u16,

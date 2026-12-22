@@ -7,10 +7,15 @@ use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{Attribute, QualName, parse_document};
 
 use crate::doc::css::{CssSheet, CssStyle};
-use crate::doc::{Block, BlockKind, ChapterDoc, ImageRef, InlineRun, StyleFlags};
-use crate::epub::archive::{parent_dir, resolve_href};
+use crate::doc::{
+    Block, BlockKind, ChapterDoc, DocLink, ImageRef, InlineRun, LinkTarget, StyleFlags,
+};
+use crate::epub::archive::{parent_dir, percent_decode, resolve_href, split_href};
 use crate::images::{parse_pixel_dims, parse_svg_viewbox_dims};
 use crate::layout::{is_cjk_char, sanitize_nfc, sanitize_nfc_cow};
+
+/// Stands in for note markers that the book draws as an inline image.
+const IMAGE_NOTE_LABEL: &str = "[注]";
 
 pub(crate) struct DomNode {
     pub parent: Option<usize>,
@@ -697,6 +702,7 @@ pub(crate) fn parse_chapter_dom_with_context(
         blocks: builder.blocks,
         runs: builder.runs,
         anchors: builder.anchors,
+        links: builder.links,
     }
 }
 
@@ -791,6 +797,7 @@ struct DocBuilder<'a, 'p> {
     runs: Vec<InlineRun>,
     anchors: HashMap<String, (u32, u32)>,
     pending_anchors: Vec<String>,
+    links: Vec<DocLink>,
     open: Option<OpenBlock>,
     first_heading: String,
     saw_image: bool,
@@ -818,6 +825,7 @@ impl<'a, 'p> DocBuilder<'a, 'p> {
             runs: Vec::with_capacity(256),
             anchors: HashMap::new(),
             pending_anchors: Vec::new(),
+            links: Vec::new(),
             open: None,
             first_heading: String::new(),
             saw_image: false,
@@ -857,6 +865,7 @@ impl<'a, 'p> DocBuilder<'a, 'p> {
         if single {
             self.text.clear();
             self.runs.clear();
+            self.links.clear();
         }
         let text_start = self.text.len() as u32;
         let runs_start = self.runs.len() as u32;
@@ -1466,6 +1475,27 @@ impl<'a, 'p> DocBuilder<'a, 'p> {
                         self.push_hard_break(ctx);
                     }
                     "img" | "image" => {
+                        let note = self
+                            .dom
+                            .elem_attr(node_id, "alt")
+                            .map(str::trim)
+                            .filter(|a| !a.is_empty())
+                            .filter(|_| class_attr.is_some_and(|c| c.contains("footnote")));
+                        if let Some(note) = note {
+                            let start = self.text.len();
+                            self.push_text(
+                                IMAGE_NOTE_LABEL,
+                                WalkCtx {
+                                    style: ctx.style.union(StyleFlags::LINK),
+                                    ..ctx
+                                },
+                            );
+                            self.links.push(DocLink {
+                                range: start as u32..self.text.len() as u32,
+                                target: LinkTarget::Note(note.to_owned()),
+                            });
+                            return;
+                        }
                         self.emit_image_node(node_id, None);
                     }
                     "b" | "strong" => {
@@ -1487,11 +1517,25 @@ impl<'a, 'p> DocBuilder<'a, 'p> {
                         }
                     }
                     "a" => {
-                        if self.dom.elem_attr(node_id, "href").is_some() {
+                        let href = self.dom.elem_attr(node_id, "href");
+                        if href.is_some() {
                             ctx.style = ctx.style.union(StyleFlags::LINK);
                         }
-                        for c in self.dom.children(node_id) {
-                            self.walk(c, ctx);
+                        let start = self.text.len();
+                        // Mid-sentence only: a linked image standing alone is a figure.
+                        let mid_text = self.open.as_ref().is_some_and(|o| o.last_char.is_some());
+                        if mid_text
+                            && href.is_some_and(|h| h.contains('#'))
+                            && self.is_image_only(node_id)
+                        {
+                            self.push_text(IMAGE_NOTE_LABEL, ctx);
+                        } else {
+                            for c in self.dom.children(node_id) {
+                                self.walk(c, ctx);
+                            }
+                        }
+                        if let Some(href) = href {
+                            self.push_link(start, href);
                         }
                     }
                     "rt" => {
@@ -1535,6 +1579,43 @@ impl<'a, 'p> DocBuilder<'a, 'p> {
                 }
             }
         }
+    }
+
+    fn is_image_only(&self, node_id: usize) -> bool {
+        let mut text = String::new();
+        self.dom.collect_text(node_id, &mut text);
+        text.trim().is_empty() && self.subtree_has_image(node_id)
+    }
+
+    fn push_link(&mut self, start: usize, href: &str) {
+        let Some(label) = self.text.get(start..) else {
+            return;
+        };
+        let lead = label.len() - label.trim_start().len();
+        let start = start + lead;
+        let end = start + label.trim().len();
+        let href = href.trim();
+        if start >= end || href.is_empty() {
+            return;
+        }
+        let scheme = href.split(':').next().unwrap_or("").to_ascii_lowercase();
+        let target = if matches!(scheme.as_str(), "http" | "https" | "mailto") {
+            LinkTarget::External(href.to_owned())
+        } else {
+            let (raw_path, fragment) = split_href(href);
+            LinkTarget::Internal {
+                path: if raw_path.is_empty() {
+                    String::new()
+                } else {
+                    resolve_href(self.chapter_dir, raw_path)
+                },
+                fragment: fragment.map(percent_decode),
+            }
+        };
+        self.links.push(DocLink {
+            range: start as u32..end as u32,
+            target,
+        });
     }
 
     fn subtree_has_image(&self, node_id: usize) -> bool {
@@ -1716,6 +1797,27 @@ mod tests {
             doc.block_text(2),
             "\u{6F22}\u{5B57}(\u{304B}\u{3093}\u{3058})"
         );
+    }
+
+    #[test]
+    fn links_and_image_note_markers_are_recorded_inline() {
+        let html = concat!(
+            "<html><body><p>正文<a href=\"#n1\">(1)</a>继续",
+            "<a href=\"#n2\"><img src=\"note.png\"/></a>，",
+            "<img class=\"qqreader-footnote\" alt=\"内嵌注释\" src=\"n.png\"/>",
+            "<a href=\"https://example.com\">外链</a></p><p id=\"n1\">注释</p></body></html>"
+        );
+        let doc = parse_chapter_html(0, "", "", html.as_bytes(), &CssSheet::new());
+        assert_eq!(doc.block_text(0), "正文(1)继续[注]，[注]外链");
+        let labels: Vec<&str> = doc
+            .links
+            .iter()
+            .map(|l| &doc.text[l.range.start as usize..l.range.end as usize])
+            .collect();
+        assert_eq!(labels, ["(1)", "[注]", "[注]", "外链"]);
+        assert!(doc.links[..3].iter().all(|l| doc.is_note_ref(l)));
+        assert!(!doc.is_note_ref(&doc.links[3]));
+        assert_eq!(doc.links[2].target, LinkTarget::Note("内嵌注释".into()));
     }
 
     #[test]

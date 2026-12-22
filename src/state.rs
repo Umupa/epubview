@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -34,12 +35,61 @@ impl SavedProgress {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ShelfEntry {
+    pub title: String,
+    pub percent: u8,
+    /// Unix seconds.
+    pub opened: u64,
+}
+
+/// Time spent reading on one local day.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+struct DayLog {
+    /// Year * 1000 + day of year.
+    day: u32,
+    seconds: u64,
+}
+
+/// Local calendar day and hour.
+pub fn local_day_and_hour() -> (u32, u32) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    let tm = unsafe {
+        libc::localtime_r(&now, tm.as_mut_ptr());
+        tm.assume_init()
+    };
+    (
+        (tm.tm_year + 1900) as u32 * 1000 + tm.tm_yday as u32,
+        tm.tm_hour as u32,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShelfBook {
+    pub path: PathBuf,
+    pub title: String,
+    pub percent: Option<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 struct StateFileData {
     last_book: Option<String>,
     books: HashMap<String, SavedProgress>,
+    shelf: HashMap<String, ShelfEntry>,
+    today: DayLog,
     seen_first_run_hint: bool,
+}
+
+fn file_title(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 pub struct StateStore {
@@ -101,6 +151,92 @@ impl StateStore {
 
     pub fn last_book(&self) -> Option<PathBuf> {
         self.data.last_book.as_ref().map(PathBuf::from)
+    }
+
+    pub fn add_reading_time(&mut self, seconds: u64) {
+        let (day, _) = local_day_and_hour();
+        if self.data.today.day != day {
+            self.data.today = DayLog { day, seconds: 0 };
+        }
+        self.data.today.seconds += seconds;
+    }
+
+    pub fn minutes_today(&self) -> u64 {
+        let log = self.data.today;
+        if log.day == local_day_and_hour().0 {
+            log.seconds / 60
+        } else {
+            0
+        }
+    }
+
+    pub fn record_shelf(&mut self, book_path: &Path, title: &str, percent: u8) {
+        let key = self.cached_key(book_path);
+        let opened = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.data.shelf.insert(
+            key,
+            ShelfEntry {
+                title: title.trim().to_owned(),
+                percent,
+                opened,
+            },
+        );
+    }
+
+    /// Books read before, most recent first, then unread EPUBs sitting next to them.
+    pub fn shelf(&self) -> Vec<ShelfBook> {
+        let mut read: Vec<(u64, ShelfBook)> = self
+            .data
+            .books
+            .keys()
+            .filter(|key| Path::new(key).exists())
+            .map(|key| {
+                let path = PathBuf::from(key);
+                let meta = self.data.shelf.get(key);
+                let title = meta
+                    .map(|m| m.title.clone())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| file_title(&path));
+                (
+                    meta.map_or(0, |m| m.opened),
+                    ShelfBook {
+                        path,
+                        title,
+                        percent: meta.map(|m| m.percent),
+                    },
+                )
+            })
+            .collect();
+        read.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+        let mut out: Vec<ShelfBook> = read.into_iter().map(|(_, b)| b).collect();
+
+        let mut dirs: Vec<PathBuf> = out
+            .iter()
+            .filter_map(|b| b.path.parent().map(Path::to_path_buf))
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        let mut unread: Vec<ShelfBook> = dirs
+            .iter()
+            .filter_map(|d| fs::read_dir(d).ok())
+            .flat_map(|entries| entries.flatten().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("epub"))
+                    && !out.iter().any(|b| b.path == *p)
+            })
+            .map(|path| ShelfBook {
+                title: file_title(&path),
+                path,
+                percent: None,
+            })
+            .collect();
+        unread.sort_by(|a, b| a.title.cmp(&b.title));
+        out.append(&mut unread);
+        out
     }
 
     pub fn has_seen_first_run_hint(&self) -> bool {

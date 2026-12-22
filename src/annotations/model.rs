@@ -58,6 +58,39 @@ impl HighlightColor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HighlightStyle {
+    #[default]
+    Marker,
+    Wave,
+    Line,
+}
+
+impl HighlightStyle {
+    pub const ALL: [Self; 3] = [Self::Marker, Self::Wave, Self::Line];
+
+    #[inline]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Marker => Self::Wave,
+            Self::Wave => Self::Line,
+            Self::Line => Self::Marker,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HighlightStyle {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(match s.to_ascii_lowercase().as_str() {
+            "wave" => Self::Wave,
+            "line" => Self::Line,
+            _ => Self::Marker,
+        })
+    }
+}
+
 impl<'de> Deserialize<'de> for HighlightColor {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
@@ -79,6 +112,8 @@ pub struct Annotation {
     pub text: String,
     #[serde(default)]
     pub color: HighlightColor,
+    #[serde(default)]
+    pub style: HighlightStyle,
     #[serde(default)]
     pub note: String,
     #[serde(default)]

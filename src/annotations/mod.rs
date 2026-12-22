@@ -9,19 +9,21 @@ use std::path::Path;
 
 use crate::doc::ChapterDoc;
 pub use model::{
-    ANNOTATIONS_SCHEMA_VERSION, Annotation, AnnotationsFile, HighlightColor, TextPos,
-    format_display_time, generate_id, now_rfc3339_utc,
+    ANNOTATIONS_SCHEMA_VERSION, Annotation, AnnotationsFile, HighlightColor, HighlightStyle,
+    TextPos, format_display_time, generate_id, now_rfc3339_utc,
 };
 pub use relocate::{
     RelocateOutcome, ResolvedHighlight, doc_span_to_text_positions, extract_text_for_positions,
     resolve_annotation, resolve_chapter_annotations,
 };
+pub(crate) use store::sha256_file;
 pub use store::{AnnotationStore, compute_book_hash};
 
 pub struct AnnotationManager {
     store: AnnotationStore,
     chapter_cache: HashMap<usize, Vec<ResolvedHighlight>>,
     validated_chapters: HashSet<usize>,
+    search_marks: HashMap<usize, Vec<ResolvedHighlight>>,
 }
 
 impl AnnotationManager {
@@ -38,6 +40,7 @@ impl AnnotationManager {
             store,
             chapter_cache: HashMap::new(),
             validated_chapters: HashSet::new(),
+            search_marks: HashMap::new(),
         }
     }
 
@@ -144,6 +147,7 @@ impl AnnotationManager {
             end,
             text,
             color,
+            style: HighlightStyle::default(),
             note,
             created: now.clone(),
             updated: now,
@@ -195,6 +199,46 @@ impl AnnotationManager {
         self.store.mark_dirty();
         self.store.save()?;
         Ok(true)
+    }
+
+    pub fn set_style(&mut self, id: &str, style: HighlightStyle) -> io::Result<bool> {
+        let Some(ann) = self.store.file.annotations.iter_mut().find(|a| a.id == id) else {
+            return Ok(false);
+        };
+        let ch = ann.chapter;
+        ann.style = style;
+        ann.updated = now_rfc3339_utc();
+        self.invalidate_chapter(ch);
+        self.store.mark_dirty();
+        self.store.save()?;
+        Ok(true)
+    }
+
+    /// Puts a previously deleted annotation back.
+    pub fn restore(&mut self, ann: Annotation) -> io::Result<()> {
+        let ch = ann.chapter;
+        self.store.file.annotations.retain(|a| a.id != ann.id);
+        self.store.file.annotations.push(ann);
+        self.store
+            .file
+            .annotations
+            .sort_by(|a, b| a.cmp_book_order(b));
+        self.invalidate_chapter(ch);
+        self.store.mark_dirty();
+        self.store.save()
+    }
+
+    pub fn set_search_marks(&mut self, marks: HashMap<usize, Vec<ResolvedHighlight>>) {
+        self.search_marks = marks;
+    }
+
+    /// Annotations plus search matches, in paint order.
+    pub fn painted_for_chapter(&self, chapter: usize) -> Vec<ResolvedHighlight> {
+        let mut out = self.resolved_for_chapter(chapter).to_vec();
+        if let Some(marks) = self.search_marks.get(&chapter) {
+            out.extend_from_slice(marks);
+        }
+        out
     }
 
     pub fn invalidate_chapter(&mut self, chapter: usize) {

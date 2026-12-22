@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::annotations::model::{Annotation, HighlightColor, TextPos};
+use crate::annotations::model::{Annotation, HighlightColor, HighlightStyle, TextPos};
 use crate::doc::ChapterDoc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,7 +9,39 @@ pub struct ResolvedHighlight {
     pub doc_start: u32,
     pub doc_end: u32,
     pub color: HighlightColor,
+    pub style: HighlightStyle,
     pub has_note: bool,
+}
+
+const SEARCH_MARK_ID: &str = "\u{1}match";
+const SEARCH_CURRENT_ID: &str = "\u{1}match-current";
+
+impl ResolvedHighlight {
+    /// A search match drawn through the highlight pipeline without being a stored annotation.
+    pub fn search_mark(doc_start: u32, doc_end: u32, current: bool) -> Self {
+        Self {
+            id: if current {
+                SEARCH_CURRENT_ID
+            } else {
+                SEARCH_MARK_ID
+            }
+            .to_owned(),
+            doc_start,
+            doc_end,
+            color: HighlightColor::Yellow,
+            style: HighlightStyle::Marker,
+            has_note: false,
+        }
+    }
+
+    /// `Some(is_current)` when this is a search match rather than an annotation.
+    #[inline]
+    pub fn search_state(&self) -> Option<bool> {
+        if !self.id.starts_with('\u{1}') {
+            return None;
+        }
+        Some(self.id == SEARCH_CURRENT_ID)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +168,7 @@ pub fn resolve_chapter_annotations(
                     doc_start,
                     doc_end,
                     color: ann.color,
+                    style: ann.style,
                     has_note: !ann.note.trim().is_empty(),
                 });
             }
@@ -491,6 +524,7 @@ mod tests {
             end,
             text: text.into(),
             color: HighlightColor::Yellow,
+            style: Default::default(),
             note: "Note".into(),
             created: "2026-12-21T06:00:00Z".into(),
             updated: "2026-12-21T06:00:00Z".into(),

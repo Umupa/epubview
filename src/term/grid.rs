@@ -14,6 +14,7 @@ impl CellAttrs {
     pub const ITALIC: Self = Self(1 << 2);
     pub const UNDERLINE: Self = Self(1 << 3);
     pub const REVERSE: Self = Self(1 << 4);
+    pub const UNDERCURL: Self = Self(1 << 5);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -36,6 +37,7 @@ pub struct CellStyle {
     pub fg: Color,
     pub bg: Color,
     pub attrs: CellAttrs,
+    pub underline: Color,
 }
 
 impl CellStyle {
@@ -43,6 +45,7 @@ impl CellStyle {
         matches!(self.fg, Color::Default)
             && matches!(self.bg, Color::Default)
             && self.attrs.is_empty()
+            && matches!(self.underline, Color::Default)
     }
 }
 
@@ -558,8 +561,20 @@ fn write_sgr(buf: &mut Vec<u8>, style: CellStyle) {
     if style.attrs.contains(CellAttrs::UNDERLINE) {
         buf.extend_from_slice(b";4");
     }
+    if style.attrs.contains(CellAttrs::UNDERCURL) {
+        // Plain underline first, for terminals that skip the colon form.
+        buf.extend_from_slice(b";4;4:3");
+    }
     if style.attrs.contains(CellAttrs::REVERSE) {
         buf.extend_from_slice(b";7");
+    }
+    if let Color::Rgb(r, g, b) = style.underline {
+        buf.extend_from_slice(b";58:2::");
+        write_u8(buf, r);
+        buf.push(b':');
+        write_u8(buf, g);
+        buf.push(b':');
+        write_u8(buf, b);
     }
     match style.fg {
         Color::Default => {}
@@ -736,6 +751,7 @@ mod tests {
                 fg: Color::Ansi(3),
                 bg: Color::Ansi(2),
                 attrs: CellAttrs::NONE,
+                ..CellStyle::default()
             },
         );
         assert_eq!(std::str::from_utf8(&buf).unwrap(), "\x1b[0;33;42m");

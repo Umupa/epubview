@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::annotations::ResolvedHighlight;
+use crate::annotations::{HighlightStyle, ResolvedHighlight};
 use crate::doc::{BlockKind, ChapterDoc, ImageRef, StyleFlags};
 use crate::gfx::chrome::{ChromeRenderer, GfxChromeState, GfxPanelSnapshot, GfxUiHitMap};
 use crate::gfx::fonts::{FontEntry, resolve_font_entry};
@@ -80,6 +80,7 @@ unsafe extern "C" {
         is_external: bool,
     ) -> CFStringRef;
     fn CFStringGetLength(s: CFStringRef) -> CFIndex;
+    fn CFNumberCreate(alloc: CFAllocatorRef, kind: CFIndex, value: *const c_void) -> CFTypeRef;
     fn CFDictionaryCreate(
         alloc: CFAllocatorRef,
         keys: *const CFTypeRef,
@@ -110,6 +111,9 @@ unsafe extern "C" {
 unsafe extern "C" {
     static kCTFontAttributeName: CFStringRef;
     static kCTForegroundColorAttributeName: CFStringRef;
+    static kCTUnderlineStyleAttributeName: CFStringRef;
+    static kCTUnderlineColorAttributeName: CFStringRef;
+    static kCTBaselineOffsetAttributeName: CFStringRef;
     fn CTFontCreateWithName(name: CFStringRef, size: CGFloat, matrix: *const c_void) -> CTFontRef;
     fn CTFontGetAscent(font: CTFontRef) -> CGFloat;
     fn CTTypesetterCreateWithAttributedString(s: CFAttributedStringRef) -> CTTypesetterRef;
@@ -163,6 +167,25 @@ unsafe extern "C" {
     fn CGContextFillRect(ctx: CGContextRef, rect: CGRect);
     fn CGContextAddPath(ctx: CGContextRef, path: CGPathRef);
     fn CGContextFillPath(ctx: CGContextRef);
+    fn CGContextBeginPath(ctx: CGContextRef);
+    fn CGContextMoveToPoint(ctx: CGContextRef, x: CGFloat, y: CGFloat);
+    fn CGContextAddQuadCurveToPoint(
+        ctx: CGContextRef,
+        cx: CGFloat,
+        cy: CGFloat,
+        x: CGFloat,
+        y: CGFloat,
+    );
+    fn CGContextAddLineToPoint(ctx: CGContextRef, x: CGFloat, y: CGFloat);
+    fn CGContextStrokePath(ctx: CGContextRef);
+    fn CGContextSetLineWidth(ctx: CGContextRef, width: CGFloat);
+    fn CGContextSetRGBStrokeColor(
+        ctx: CGContextRef,
+        r: CGFloat,
+        g: CGFloat,
+        b: CGFloat,
+        a: CGFloat,
+    );
     fn CGPathCreateWithRoundedRect(
         rect: CGRect,
         corner_width: CGFloat,
@@ -281,9 +304,10 @@ impl GfxStyleConfig {
 
     pub fn para_gap_px(&self) -> f64 {
         let mult = match self.paragraph_spacing {
-            0 => 0.38,
-            1 => 0.72,
-            _ => 1.12,
+            0 => 0.0,
+            1 => 0.5,
+            2 => 0.9,
+            _ => 1.4,
         };
         self.font_size_px * mult
     }
@@ -420,6 +444,9 @@ pub struct GfxRasterMeta {
     pub note_markers_px: Vec<(f64, f64, f64, f64, String)>,
 }
 
+/// Gap kept above the first line after a snapped scroll.
+const PAGE_SNAP_PX: f64 = 4.0;
+
 impl GfxChapterLayout {
     pub fn page_count(&self) -> usize {
         self.pages.len().max(1)
@@ -456,14 +483,17 @@ impl GfxChapterLayout {
         if self.lines.is_empty() {
             return 0.0;
         }
-        let top_margin = self.lines[0].scroll_y_px;
         let idx = self.line_for_anchor(block_idx, byte_offset);
         if let Some(line) = self.lines.get(idx)
             && (line.block_idx > block_idx
                 || (line.block_idx == block_idx
                     && byte_offset < line.byte_range.end.max(line.byte_range.start + 1)))
         {
-            return (line.scroll_y_px - top_margin).max(0.0);
+            return if idx == 0 {
+                0.0
+            } else {
+                (line.scroll_y_px - PAGE_SNAP_PX).max(0.0)
+            };
         }
         0.0
     }
@@ -498,6 +528,66 @@ impl GfxChapterLayout {
                     && byte_offset >= line.byte_range.end.max(line.byte_range.start + 1))
         });
         idx.min(self.lines.len().saturating_sub(1))
+    }
+
+    fn text_byte_range(&self, lines: Range<usize>) -> Option<Range<u32>> {
+        let mut text = self.lines[lines]
+            .iter()
+            .filter(|l| l.kind == GfxLineKind::Text)
+            .map(|l| l.byte_range.clone());
+        let first = text.next()?;
+        let end = text.next_back().map_or(first.end, |l| l.end);
+        Some(first.start..end)
+    }
+
+    pub fn page_byte_range(&self, page_idx: usize) -> Option<Range<u32>> {
+        self.text_byte_range(self.pages.get(page_idx)?.line_range.clone())
+    }
+
+    /// Text on lines that are entirely inside the window `[top, top + view_h]`.
+    pub fn scroll_byte_range(&self, top: f64, view_h: f64) -> Option<Range<u32>> {
+        let start = self.lines.partition_point(|l| l.scroll_y_px < top);
+        let end = self
+            .lines
+            .partition_point(|l| l.scroll_y_px + l.step_px <= top + view_h);
+        (start < end)
+            .then(|| self.text_byte_range(start..end))
+            .flatten()
+    }
+
+    pub fn anchor_line_y(&self, block_idx: u32, byte_offset: u32) -> (f64, f64) {
+        let line = &self.lines[self.line_for_anchor(block_idx, byte_offset)];
+        (line.scroll_y_px, line.step_px)
+    }
+
+    /// Scroll offset that puts the first line cut off at the bottom at the top instead.
+    /// `None` once the last line is already fully visible.
+    pub fn scroll_page_down(&self, scroll_y: f64, view_h: f64) -> Option<f64> {
+        let top = self.lines.iter().find(|l| {
+            l.scroll_y_px + l.step_px > scroll_y + view_h && l.scroll_y_px > scroll_y + 1.0
+        })?;
+        Some((top.scroll_y_px - PAGE_SNAP_PX).max(0.0))
+    }
+
+    pub fn scroll_page_up(&self, scroll_y: f64, view_h: f64) -> f64 {
+        let first_visible = self
+            .lines
+            .iter()
+            .find(|l| l.scroll_y_px >= scroll_y - 1.0)
+            .map_or(scroll_y, |l| l.scroll_y_px);
+        self.snap_to_line(first_visible - view_h)
+            .min((scroll_y - 1.0).max(0.0))
+    }
+
+    /// Nearest offset at or below `y` that starts on a line instead of cutting through one.
+    pub fn snap_to_line(&self, y: f64) -> f64 {
+        if y <= 0.0 {
+            return 0.0;
+        }
+        self.lines
+            .iter()
+            .find(|l| l.scroll_y_px - PAGE_SNAP_PX >= y)
+            .map_or(y, |l| l.scroll_y_px - PAGE_SNAP_PX)
     }
 
     pub fn repaginate_anchored(
@@ -837,6 +927,9 @@ pub struct CoreTextEngine {
     h2_font: CTFontRef,
     h3_font: CTFontRef,
     ui_font: CTFontRef,
+    note_ref_font: CTFontRef,
+    note_ref_offset: CFTypeRef,
+    underline_single: CFTypeRef,
     fg_color: CGColorRef,
     muted_color: CGColorRef,
     faint_color: CGColorRef,
@@ -859,6 +952,29 @@ pub struct CoreTextEngine {
     h3_ascent: f64,
     ui_ascent: f64,
     resized_img_cache: RefCell<HashMap<(String, u32, u32), Arc<DecodedImage>>>,
+}
+
+const K_CF_NUMBER_SINT32: CFIndex = 3;
+const K_CF_NUMBER_FLOAT64: CFIndex = 6;
+
+unsafe fn cf_i32(v: i32) -> CFTypeRef {
+    unsafe {
+        CFNumberCreate(
+            ptr::null(),
+            K_CF_NUMBER_SINT32,
+            &raw const v as *const c_void,
+        )
+    }
+}
+
+unsafe fn cf_f64(v: f64) -> CFTypeRef {
+    unsafe {
+        CFNumberCreate(
+            ptr::null(),
+            K_CF_NUMBER_FLOAT64,
+            &raw const v as *const c_void,
+        )
+    }
 }
 
 unsafe fn make_attr_dict(font: CTFontRef, color: CGColorRef) -> CFDictionaryRef {
@@ -895,6 +1011,10 @@ impl CoreTextEngine {
             let h2_font = create_font(fe.bold_ps, fs * 1.28);
             let h3_font = create_font(fe.bold_ps, fs * 1.12);
             let ui_font = create_font("PingFangSC-Regular", (fs * 0.68).max(11.0));
+
+            let note_ref_font = create_font("PingFangSC-Regular", fs * 0.62);
+            let note_ref_offset = cf_f64(fs * 0.36);
+            let underline_single = cf_i32(1);
 
             let fg_color = create_color(cs, config.fg, 1.0);
             let muted_rgb = blend_rgb(config.fg, config.bg, 0.50);
@@ -954,6 +1074,9 @@ impl CoreTextEngine {
                 h2_font,
                 h3_font,
                 ui_font,
+                note_ref_font,
+                note_ref_offset,
+                underline_single,
                 fg_color,
                 muted_color,
                 faint_color,
@@ -1215,22 +1338,22 @@ impl CoreTextEngine {
                     self.h1_attrs,
                     self.h1_ascent,
                     fs * 1.48 * 1.35,
-                    fs * 1.0,
-                    fs * 0.85,
+                    fs * 1.6,
+                    fs * 1.5,
                 ),
                 BlockKind::Heading(2) => (
                     self.h2_attrs,
                     self.h2_ascent,
                     fs * 1.28 * 1.35,
-                    fs * 0.85,
-                    fs * 0.65,
+                    fs * 1.3,
+                    fs * 1.0,
                 ),
                 BlockKind::Heading(_) => (
                     self.h3_attrs,
                     self.h3_ascent,
                     fs * 1.12 * 1.35,
-                    fs * 0.65,
-                    fs * 0.5,
+                    fs * 1.0,
+                    fs * 0.7,
                 ),
                 BlockKind::Quote => (
                     self.quote_attrs,
@@ -1471,6 +1594,30 @@ impl CoreTextEngine {
                             length: run_u16 as CFIndex,
                         };
                         if (range.location + range.length) <= total_u16 {
+                            let is_note_ref = run.style.contains(StyleFlags::LINK)
+                                && doc
+                                    .link_at(run.text_range.start)
+                                    .is_some_and(|l| doc.is_note_ref(l));
+                            if is_note_ref {
+                                for (name, value) in [
+                                    (kCTFontAttributeName, self.note_ref_font),
+                                    (kCTForegroundColorAttributeName, self.muted_color),
+                                    (kCTBaselineOffsetAttributeName, self.note_ref_offset),
+                                ] {
+                                    CFAttributedStringSetAttribute(mutable, range, name, value);
+                                }
+                                u16_cursor += run_u16;
+                                prev_byte = re;
+                                continue;
+                            }
+                            if run.style.contains(StyleFlags::LINK) {
+                                for (name, value) in [
+                                    (kCTUnderlineStyleAttributeName, self.underline_single),
+                                    (kCTUnderlineColorAttributeName, self.faint_color),
+                                ] {
+                                    CFAttributedStringSetAttribute(mutable, range, name, value);
+                                }
+                            }
                             if run.style.contains(StyleFlags::CODE) {
                                 CFAttributedStringSetAttribute(
                                     mutable,
@@ -1862,7 +2009,7 @@ impl CoreTextEngine {
                 );
 
                 for seg in segments {
-                    if let Some(div_title) = seg.divider_title {
+                    if let Some(div_title) = seg.divider_label() {
                         let div_y_doc = seg.y_offset_px - seg.divider_height_px * 0.5;
                         if div_y_doc >= scroll_y_px - 60.0 && div_y_doc <= bottom_doc + 60.0 {
                             let screen_y = header_h + (div_y_doc - scroll_y_px);
@@ -2074,10 +2221,9 @@ impl CoreTextEngine {
                 if let Some((txt, align)) = &chrome.notice_toast {
                     chrome_renderer.draw_footer_bar(
                         ctx,
-                        w as f64,
                         h as f64,
                         footer_h,
-                        0.0,
+                        (20.0, w as f64 - 20.0),
                         "",
                         chrome.chrome_faded,
                         Some((txt.as_str(), *align)),
@@ -2422,7 +2568,7 @@ impl CoreTextEngine {
         &self,
         full_w: u32,
         footer_h: u32,
-        min_left_x: f64,
+        span: (f64, f64),
         right_label: &str,
         faded: bool,
         notice: Option<(&str, ToastAlign)>,
@@ -2439,10 +2585,9 @@ impl CoreTextEngine {
             let ctx = self.begin_bitmap_context(rgba_out, w, h);
             chrome_renderer.draw_footer_bar(
                 ctx,
-                w as f64,
                 h as f64,
                 h as f64,
-                min_left_x,
+                span,
                 right_label,
                 faded,
                 notice,
@@ -2456,7 +2601,7 @@ impl CoreTextEngine {
         &self,
         full_w: u32,
         footer_h: u32,
-        min_left_x: f64,
+        span: (f64, f64),
         right_label: &str,
         faded: bool,
         notice: Option<(&str, ToastAlign)>,
@@ -2467,7 +2612,7 @@ impl CoreTextEngine {
         self.rasterize_footer_strip_into_slice(
             full_w,
             footer_h,
-            min_left_x,
+            span,
             right_label,
             faded,
             notice,
@@ -2548,7 +2693,7 @@ impl CoreTextEngine {
             let ctx = self.begin_bitmap_context(rgba_out, w, h);
 
             for seg in segments {
-                if let Some(div_title) = seg.divider_title {
+                if let Some(div_title) = seg.divider_label() {
                     let div_y_doc = seg.y_offset_px - seg.divider_height_px * 0.5;
                     if div_y_doc >= strip_top_px - 60.0 && div_y_doc <= strip_bottom_px + 60.0 {
                         let local_y = div_y_doc - strip_top_px;
@@ -2903,8 +3048,18 @@ impl CoreTextEngine {
                             if let Some((x0, x1)) =
                                 self.byte_span_to_line_x(doc, line, ct.0, ov_s, ov_e, draw_x)
                             {
-                                let hp = self.config.palette.highlights[hl.color.index()];
+                                let hp = self.config.palette.paint_for(hl);
                                 let is_flash = overlays.flash_bright_id == Some(hl.id.as_str());
+                                if hl.style != HighlightStyle::Marker && !is_flash {
+                                    self.draw_text_underline(
+                                        ctx,
+                                        hl.style,
+                                        x0,
+                                        x1,
+                                        canvas_h - (rect_top + rect_h),
+                                        color_to_rgb(hp.dot_fg, self.config.fg),
+                                    );
+                                }
                                 let fill_rgb = if is_flash {
                                     color_to_rgb(
                                         hp.flash_bg,
@@ -2916,20 +3071,22 @@ impl CoreTextEngine {
                                         blend_rgb(self.config.fg, self.config.bg, 0.25),
                                     )
                                 };
-                                self.fill_rounded_rect(
-                                    ctx,
-                                    x0 - 2.0,
-                                    canvas_h - (rect_top + rect_h),
-                                    (x1 - x0 + 4.0).max(4.0),
-                                    rect_h,
-                                    radius,
-                                    fill_rgb,
-                                    if self.config.transparent_bg {
-                                        0.55
-                                    } else {
-                                        1.0
-                                    },
-                                );
+                                if hl.style == HighlightStyle::Marker || is_flash {
+                                    self.fill_rounded_rect(
+                                        ctx,
+                                        x0 - 2.0,
+                                        canvas_h - (rect_top + rect_h),
+                                        (x1 - x0 + 4.0).max(4.0),
+                                        rect_h,
+                                        radius,
+                                        fill_rgb,
+                                        if self.config.transparent_bg {
+                                            0.55
+                                        } else {
+                                            1.0
+                                        },
+                                    );
+                                }
 
                                 let px_rect = PxRect {
                                     left: x0,
@@ -3014,6 +3171,47 @@ impl CoreTextEngine {
                     CTLineDraw(ct.0, ctx);
                 }
             }
+        }
+    }
+
+    unsafe fn draw_text_underline(
+        &self,
+        ctx: CGContextRef,
+        style: HighlightStyle,
+        x0: f64,
+        x1: f64,
+        y: f64,
+        rgb: Rgb,
+    ) {
+        let s = self.config.dpi_scale;
+        unsafe {
+            CGContextSetRGBStrokeColor(
+                ctx,
+                rgb.r as f64 / 255.0,
+                rgb.g as f64 / 255.0,
+                rgb.b as f64 / 255.0,
+                1.0,
+            );
+            CGContextBeginPath(ctx);
+            CGContextMoveToPoint(ctx, x0, y);
+            if style == HighlightStyle::Line {
+                CGContextSetLineWidth(ctx, 2.0 * s);
+                CGContextAddLineToPoint(ctx, x1, y);
+            } else {
+                CGContextSetLineWidth(ctx, 1.6 * s);
+                let half = 5.0 * s;
+                let amp = 3.6 * s;
+                let mut x = x0;
+                let mut up = true;
+                while x < x1 {
+                    let nx = (x + half).min(x1);
+                    let peak = if up { y + amp } else { y - amp };
+                    CGContextAddQuadCurveToPoint(ctx, (x + nx) * 0.5, peak, nx, y);
+                    x = nx;
+                    up = !up;
+                }
+            }
+            CGContextStrokePath(ctx);
         }
     }
 
@@ -3303,6 +3501,18 @@ pub struct ScrollSegment<'a> {
     pub overlays: GfxOverlays<'a>,
 }
 
+impl ScrollSegment<'_> {
+    /// Chapters that open with their own heading need only the rule, not the title twice.
+    fn divider_label(&self) -> Option<&str> {
+        let title = self.divider_title?;
+        Some(if self.doc.starts_with_heading() {
+            ""
+        } else {
+            title
+        })
+    }
+}
+
 impl Drop for CoreTextEngine {
     fn drop(&mut self) {
         unsafe {
@@ -3320,6 +3530,9 @@ impl Drop for CoreTextEngine {
             CGColorRelease(self.muted_color);
             CGColorRelease(self.fg_color);
             CFRelease(self.ui_font);
+            CFRelease(self.note_ref_font);
+            CFRelease(self.note_ref_offset);
+            CFRelease(self.underline_single);
             CFRelease(self.h3_font);
             CFRelease(self.h2_font);
             CFRelease(self.h1_font);
@@ -3460,6 +3673,7 @@ mod tests {
             color: HighlightColor::Yellow,
             doc_start: p1_start,
             doc_end: p1_start + 18,
+            style: Default::default(),
             has_note: true,
         };
         let sel = Selection::from_range(0, p1_start + 18, p1_start + 36);
@@ -3541,6 +3755,7 @@ mod tests {
             ],
             runs: Vec::new(),
             anchors: HashMap::new(),
+            links: Vec::new(),
         };
 
         let engine = CoreTextEngine::new(test_config());

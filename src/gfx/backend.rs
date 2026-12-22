@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -777,8 +778,12 @@ impl GfxBackend {
 
     pub fn build_style_config(&self, settings: &Settings, canvas: GfxCanvasRect) -> GfxStyleConfig {
         let scale = self.pixel_geom.dpi_scale();
-        let font_size_px = (settings.gfx_font_size as f64 * scale).clamp(12.0, 72.0);
-        let margin_x_px = (canvas.col_width_px as f64 * 0.06).clamp(16.0 * scale, 64.0 * scale);
+        let font_size_px = (settings.gfx_font_size as f64 * scale).clamp(12.0, 126.0);
+        // A measure that is a whole number of characters keeps justified CJK lines evenly set.
+        let col_w = canvas.col_width_px as f64;
+        let min_margin = 24.0 * scale;
+        let chars = ((col_w - min_margin * 2.0) / font_size_px).floor().max(4.0);
+        let margin_x_px = ((col_w - chars * font_size_px) * 0.5).max(0.0);
         let margin_top_px = (canvas.canvas_h_px as f64 * 0.025).clamp(8.0 * scale, 28.0 * scale);
         let margin_bottom_px = (canvas.canvas_h_px as f64 * 0.025).clamp(8.0 * scale, 28.0 * scale);
 
@@ -1174,11 +1179,185 @@ impl GfxBackend {
 
     pub fn line_step_px(&self, settings: &Settings) -> f64 {
         let scale = self.pixel_geom.dpi_scale();
-        (settings.gfx_font_size as f64 * scale).clamp(12.0, 72.0) * settings.gfx_line_height()
+        (settings.gfx_font_size as f64 * scale).clamp(12.0, 126.0) * settings.gfx_line_height()
+    }
+
+    fn full_size_px(&self) -> (f64, f64) {
+        let g = self.pixel_geom;
+        (
+            g.cols as f64 * g.cell_w as f64,
+            g.rows as f64 * g.cell_h as f64,
+        )
+    }
+
+    pub fn help_max_scroll(&self) -> usize {
+        let (w, h) = self.full_size_px();
+        self.chrome_renderer.help_max_scroll(w, h)
+    }
+
+    pub fn picker_max_rows(&self) -> usize {
+        self.chrome_renderer.picker_max_rows(self.full_size_px().1)
     }
 
     pub fn canvas_height_px(&self, geom: Geometry) -> f64 {
         GfxCanvasRect::from_geometry(geom, self.pixel_geom, false).canvas_h_px as f64
+    }
+
+    pub fn set_colors(&mut self, fg: Rgb, bg: Rgb, palette: Palette) {
+        self.fg = fg;
+        self.bg = bg;
+        self.palette = palette;
+        self.chrome_renderer = ChromeRenderer::new(self.pixel_geom.dpi_scale(), fg, bg, palette);
+        self.engine = None;
+        self.layouts.clear();
+        self.layout_inflight.clear();
+        self.invalidate_all_visuals();
+    }
+
+    /// Text currently on screen, as `(chapter, byte range)` in reading order.
+    pub fn visible_text(&self, mode: ReadingMode) -> Vec<(usize, std::ops::Range<u32>)> {
+        let (Some(canvas), Some(entry)) = (self.last_canvas, self.layouts.get(&self.cur_chapter))
+        else {
+            return Vec::new();
+        };
+        match mode {
+            ReadingMode::Paged => (self.cur_page..self.cur_page + canvas.columns as usize)
+                .filter_map(|p| entry.layout.page_byte_range(p))
+                .map(|r| (self.cur_chapter, r))
+                .collect(),
+            ReadingMode::Scroll => {
+                let view_h = canvas.canvas_h_px as f64;
+                let single = [(self.cur_chapter, 0.0, 0.0)];
+                let segments = self
+                    .scroll_strip
+                    .as_ref()
+                    .filter(|s| s.chapter_idx == self.cur_chapter)
+                    .map_or(&single[..], |s| s.segments_meta.as_slice());
+                segments
+                    .iter()
+                    .filter_map(|&(ch, y_off, _)| {
+                        let laid = &self.layouts.get(&ch)?.layout;
+                        laid.scroll_byte_range(self.scroll_y_px - y_off, view_h)
+                            .map(|r| (ch, r))
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Brings a position on screen, moving only when it is not already visible.
+    pub fn reveal(
+        &mut self,
+        window: &mut ChapterWindow,
+        settings: &Settings,
+        geom: Geometry,
+        mode: ReadingMode,
+        target: ReadingAnchor,
+    ) -> io::Result<()> {
+        let canvas = GfxCanvasRect::from_geometry(geom, self.pixel_geom, false);
+        let cfg = self.build_style_config(settings, canvas);
+        let ch = target.chapter.min(window.chapter_count().saturating_sub(1));
+        let same_chapter = ch == self.cur_chapter;
+        self.ensure_chapter_layout(window, ch, &cfg)?;
+        let laid = &self.layouts[&ch].layout;
+        let view_h = canvas.canvas_h_px as f64;
+
+        let cols = canvas.columns as usize;
+        let page = laid.page_for_anchor(target.block, target.byte_offset);
+        if !same_chapter || page < self.cur_page || page >= self.cur_page + cols {
+            let base = if same_chapter {
+                self.cur_page % cols
+            } else {
+                0
+            };
+            // Keep spreads aligned: pages of a chapter pair up from `base`.
+            self.cur_page = page.saturating_sub((page + cols - base) % cols);
+        }
+
+        let mut scroll_y = if same_chapter { self.scroll_y_px } else { 0.0 };
+        if laid.line_count() > 0 {
+            let (y, step) = laid.anchor_line_y(target.block, target.byte_offset);
+            let on_screen = y >= scroll_y && y + step <= scroll_y + view_h;
+            if !on_screen {
+                scroll_y = laid.snap_to_line(y - view_h * 0.3).min(y);
+            }
+        }
+        self.cur_chapter = ch;
+        self.scroll_y_px = scroll_y;
+        if mode == ReadingMode::Scroll {
+            let laid = &self.layouts[&ch].layout;
+            let (b, o) = laid.anchor_for_scroll_y(scroll_y);
+            self.cur_page = laid.page_for_anchor(b, o);
+        } else {
+            let laid = &self.layouts[&ch].layout;
+            let (b, o) = laid.anchor_for_page(self.cur_page);
+            self.scroll_y_px = laid.scroll_y_for_anchor(b, o);
+        }
+        self.last_canvas = Some(canvas);
+        window.request_prefetch_neighbors(ch);
+        Ok(())
+    }
+
+    /// Scrolls by a screenful without cutting through lines.
+    pub fn scroll_page(
+        &mut self,
+        window: &mut ChapterWindow,
+        settings: &Settings,
+        geom: Geometry,
+        forward: bool,
+    ) -> io::Result<bool> {
+        let canvas = GfxCanvasRect::from_geometry(geom, self.pixel_geom, false);
+        let cfg = self.build_style_config(settings, canvas);
+        self.ensure_chapter_layout(window, self.cur_chapter, &cfg)?;
+        let view_h = canvas.canvas_h_px as f64;
+        let y = self.scroll_y_px;
+        let laid = &self.layouts[&self.cur_chapter].layout;
+        self.last_scroll_dir = if forward { 1.0 } else { -1.0 };
+
+        let next_y = if forward {
+            laid.scroll_page_down(y, view_h)
+        } else {
+            (y > 1.0).then(|| laid.scroll_page_up(y, view_h))
+        };
+        match next_y {
+            Some(ny) => self.scroll_y_px = ny,
+            None if forward && self.cur_chapter + 1 < window.chapter_count() => {
+                self.cur_chapter += 1;
+                self.ensure_chapter_layout(window, self.cur_chapter, &cfg)?;
+                self.scroll_y_px = 0.0;
+                window.request_prefetch_neighbors(self.cur_chapter);
+            }
+            None if !forward && self.cur_chapter > 0 => {
+                self.cur_chapter -= 1;
+                self.ensure_chapter_layout(window, self.cur_chapter, &cfg)?;
+                let laid = &self.layouts[&self.cur_chapter].layout;
+                self.scroll_y_px = laid.snap_to_line(laid.total_scroll_height_px - view_h);
+                window.request_prefetch_neighbors(self.cur_chapter);
+            }
+            None => return Ok(false),
+        }
+        let laid = &self.layouts[&self.cur_chapter].layout;
+        let (b, o) = laid.anchor_for_scroll_y(self.scroll_y_px);
+        self.cur_page = laid.page_for_anchor(b, o);
+        Ok(true)
+    }
+
+    /// Screenful position inside the chapter, `(current, total)`, both 1-based.
+    pub fn chapter_page(&self, mode: ReadingMode) -> (usize, usize) {
+        let Some(entry) = self.layouts.get(&self.cur_chapter) else {
+            return (1, 1);
+        };
+        match mode {
+            ReadingMode::Paged => (self.cur_page + 1, entry.layout.page_count()),
+            ReadingMode::Scroll => {
+                let view_h = self.last_canvas.map_or(600.0, |c| c.canvas_h_px as f64);
+                let total = (entry.layout.total_scroll_height_px / view_h)
+                    .ceil()
+                    .max(1.0);
+                let cur = ((self.scroll_y_px + view_h * 0.5) / view_h).floor() + 1.0;
+                (cur.min(total) as usize, total as usize)
+            }
+        }
     }
 
     pub fn jump_to_chapter_end(
@@ -1221,12 +1400,7 @@ impl GfxBackend {
         }
     }
 
-    pub fn progress_percent_label(
-        &self,
-        book: &EpubBook,
-        mode: ReadingMode,
-        columns: u8,
-    ) -> String {
+    pub fn progress_percent(&self, book: &EpubBook, mode: ReadingMode, columns: u8) -> u8 {
         let ch_frac = if let Some(entry) = self.layouts.get(&self.cur_chapter) {
             match mode {
                 ReadingMode::Paged => {
@@ -1248,10 +1422,9 @@ impl GfxBackend {
         } else {
             0.0
         };
-        let pct = (book.book_progress(self.cur_chapter, ch_frac) * 100.0)
+        (book.book_progress(self.cur_chapter, ch_frac) * 100.0)
             .round()
-            .clamp(0.0, 100.0) as u8;
-        format!("{pct}%")
+            .clamp(0.0, 100.0) as u8
     }
 
     pub fn toc_visible_capacity(&self, is_overlay: bool) -> usize {
@@ -1552,7 +1725,7 @@ impl GfxBackend {
             let cfg = self.build_style_config(settings, canvas);
             self.ensure_engine(&cfg);
             let mut res = GfxFrameResult::default();
-            let o_sig = hash_full_opaque_overlay(canvas, chrome, settings);
+            let o_sig = hash_full_opaque_overlay(canvas, chrome);
             if self.overlay_sig != Some(o_sig) {
                 self.cached_overlay_hits.clear();
                 res.raster_us = self.engine.as_ref().unwrap().rasterize_opaque_overlay_full(
@@ -1637,6 +1810,9 @@ impl GfxBackend {
         self.ui_hits.ann_tab_rect = self.cached_sidebar_hits.ann_tab_rect;
         self.ui_hits.toc_rows = self.cached_sidebar_hits.toc_rows.clone();
         self.ui_hits.ann_rows = self.cached_sidebar_hits.ann_rows.clone();
+        self.ui_hits.picker_rect = self.cached_overlay_hits.picker_rect;
+        self.ui_hits.picker_rows = self.cached_overlay_hits.picker_rows.clone();
+        self.ui_hits.caret_px = self.cached_overlay_hits.caret_px;
         self.ui_hits.settings_rect = self.cached_overlay_hits.settings_rect;
         self.ui_hits.settings_rows = self.cached_overlay_hits.settings_rows.clone();
         self.ui_hits.help_rect = self.cached_overlay_hits.help_rect;
@@ -1824,7 +2000,8 @@ impl GfxBackend {
             self.schedule_bg_chapter_layout(window, self.cur_chapter + 1, &cfg);
         }
 
-        let resolved_hls = annotations.ensure_chapter_resolved(&doc).to_vec();
+        annotations.ensure_chapter_resolved(&doc);
+        let resolved_hls = annotations.painted_for_chapter(doc.chapter_idx);
         let hl_sig = hash_highlights(&resolved_hls);
         let right_col_rel_x = canvas.body_right_x_px.saturating_sub(canvas.body_left_x_px);
         let body_place = canvas.body_place(PAGED_BODY_Z);
@@ -2319,9 +2496,11 @@ impl GfxBackend {
             None
         };
 
-        let cur_hls = annotations.ensure_chapter_resolved(&cur_doc).to_vec();
+        annotations.ensure_chapter_resolved(&cur_doc);
+        let cur_hls = annotations.painted_for_chapter(cur_doc.chapter_idx);
         let next_hls = if let Some(nd) = &next_doc {
-            annotations.ensure_chapter_resolved(nd).to_vec()
+            annotations.ensure_chapter_resolved(nd);
+            annotations.painted_for_chapter(nd.chapter_idx)
         } else {
             Vec::new()
         };
@@ -2796,7 +2975,13 @@ impl GfxBackend {
         let mut raster_us = 0u64;
         let mut encode_us = 0u64;
 
+        // Header and footer line up with the edges of the text, not the window.
+        let margin = self.build_style_config(settings, canvas).margin_x_px;
+        let text_left = canvas.body_left_x_px as f64 + margin;
+        let text_w = canvas.canvas_w_px as f64 - margin * 2.0;
+
         let mut h_sig = 0xcbf29ce484222325u64;
+        fnv_mix(&mut h_sig, &margin.to_bits().to_le_bytes());
         fnv_mix(&mut h_sig, &canvas.full_w_px.to_le_bytes());
         fnv_mix(&mut h_sig, &canvas.header_h_px.to_le_bytes());
         fnv_mix(&mut h_sig, &canvas.body_left_x_px.to_le_bytes());
@@ -2810,8 +2995,8 @@ impl GfxBackend {
             self.engine.as_ref().unwrap().rasterize_header_strip(
                 canvas.full_w_px,
                 canvas.header_h_px,
-                canvas.body_left_x_px as f64,
-                canvas.canvas_w_px as f64,
+                text_left,
+                text_w,
                 chrome.header_title.as_deref(),
                 chrome.chrome_faded,
                 &self.chrome_renderer,
@@ -2840,6 +3025,8 @@ impl GfxBackend {
         }
 
         let mut f_sig = 0xcbf29ce484222325u64;
+        fnv_mix(&mut f_sig, &text_left.to_bits().to_le_bytes());
+        fnv_mix(&mut f_sig, &text_w.to_bits().to_le_bytes());
         fnv_mix(&mut f_sig, &canvas.full_w_px.to_le_bytes());
         fnv_mix(&mut f_sig, &canvas.footer_h_px.to_le_bytes());
         fnv_mix(&mut f_sig, &canvas.sidebar_w_px.to_le_bytes());
@@ -2853,7 +3040,7 @@ impl GfxBackend {
             self.engine.as_ref().unwrap().rasterize_footer_strip(
                 canvas.full_w_px,
                 canvas.footer_h_px,
-                canvas.sidebar_w_px as f64,
+                (text_left, text_left + text_w),
                 &chrome.footer_right,
                 chrome.chrome_faded,
                 chrome.notice_toast.as_ref().map(|(s, a)| (s.as_str(), *a)),
@@ -3085,7 +3272,14 @@ fn hash_highlights(hls: &[ResolvedHighlight]) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
     for hl in hls {
         fnv_mix(&mut h, hl.id.as_bytes());
-        fnv_mix(&mut h, &[hl.color.index() as u8, u8::from(hl.has_note)]);
+        fnv_mix(
+            &mut h,
+            &[
+                hl.color.index() as u8,
+                hl.style as u8,
+                u8::from(hl.has_note),
+            ],
+        );
         fnv_mix(&mut h, &hl.doc_start.to_le_bytes());
         fnv_mix(&mut h, &hl.doc_end.to_le_bytes());
     }
@@ -3166,46 +3360,10 @@ fn hash_scroll_strip(
 }
 
 fn hash_sidebar_panel(w_px: u32, h_px: u32, p: &crate::gfx::chrome::GfxPanelSnapshot) -> u64 {
-    let mut h = 0xcbf29ce484222325u64;
-    fnv_mix(&mut h, &w_px.to_le_bytes());
-    fnv_mix(&mut h, &h_px.to_le_bytes());
-    fnv_mix(
-        &mut h,
-        &[
-            match p.active_tab {
-                crate::ui::PanelTab::Toc => 1,
-                crate::ui::PanelTab::Annotations => 2,
-            },
-            u8::from(p.focused),
-        ],
-    );
-    fnv_mix(&mut h, &p.ann_count.to_le_bytes());
-    fnv_mix(&mut h, &p.toc_scroll.to_le_bytes());
-    fnv_mix(&mut h, &p.ann_scroll.to_le_bytes());
-    for e in &p.toc_entries {
-        fnv_mix(&mut h, &e.node_idx.to_le_bytes());
-        fnv_mix(
-            &mut h,
-            &[
-                u8::from(e.expanded),
-                u8::from(e.is_active),
-                u8::from(e.is_cursor),
-            ],
-        );
-    }
-    for a in &p.ann_entries {
-        fnv_mix(&mut h, &a.ann_idx.to_le_bytes());
-        fnv_mix(
-            &mut h,
-            &[
-                a.color.index() as u8,
-                u8::from(a.is_cursor),
-                u8::from(a.confirm_delete),
-            ],
-        );
-        fnv_mix(&mut h, a.note.as_bytes());
-    }
-    h
+    let mut h = DefaultHasher::new();
+    (w_px, h_px).hash(&mut h);
+    p.hash_into(&mut h);
+    h.finish()
 }
 
 fn hash_px_rect(h: &mut u64, r: Option<PxRect>) {
@@ -3231,78 +3389,20 @@ fn hash_floating_overlay(
     fnv_mix(&mut h, &canvas.full_w_px.to_le_bytes());
     fnv_mix(&mut h, &canvas.full_h_px.to_le_bytes());
     fnv_mix(&mut h, &canvas.sidebar_w_px.to_le_bytes());
-    fnv_mix(
-        &mut h,
-        &[
-            u8::from(chrome.help_open),
-            u8::from(chrome.settings_open),
-            chrome.settings_cursor as u8,
-            u8::from(chrome.is_wide),
-            match chrome.reading_mode {
-                ReadingMode::Paged => 0,
-                ReadingMode::Scroll => 1,
-            },
-        ],
-    );
-    if let Some(m) = chrome.mode_toast {
-        fnv_mix(
-            &mut h,
-            &[
-                0xAA,
-                match m {
-                    ReadingMode::Paged => 1,
-                    ReadingMode::Scroll => 2,
-                },
-            ],
-        );
-    }
-    if chrome.settings_open {
-        fnv_mix(&mut h, settings.gfx_font.as_bytes());
-        fnv_mix(&mut h, &settings.gfx_font_size.to_le_bytes());
-        fnv_mix(
-            &mut h,
-            &[
-                settings.gfx_line_height_tenths,
-                settings.paragraph_spacing,
-                u8::from(settings.first_line_indent),
-                u8::from(settings.justify),
-                u8::from(settings.show_chapter_title),
-                u8::from(settings.auto_copy_on_select),
-                settings.render_mode as u8,
-                settings.columns as u8,
-            ],
-        );
-        fnv_mix(&mut h, &settings.content_width.to_le_bytes());
-    }
+    fnv_mix(&mut h, &chrome.floating_signature(settings).to_le_bytes());
+    use crate::gfx::chrome::GfxPopoverSnapshot as P;
     match &chrome.popover {
-        crate::gfx::chrome::GfxPopoverSnapshot::None => fnv_mix(&mut h, &[0xCC, 0]),
-        crate::gfx::chrome::GfxPopoverSnapshot::Selection { show_copy } => {
-            fnv_mix(&mut h, &[0xCC, 1, u8::from(*show_copy)]);
-            hash_px_rect(&mut h, sel_anchor);
-        }
-        crate::gfx::chrome::GfxPopoverSnapshot::Highlight { ann } => {
-            fnv_mix(&mut h, &[0xCC, 2, ann.color.index() as u8]);
-            fnv_mix(&mut h, ann.id.as_bytes());
-            fnv_mix(&mut h, ann.note.as_bytes());
-            hash_px_rect(&mut h, hl_anchor);
-        }
-        crate::gfx::chrome::GfxPopoverSnapshot::NoteEditor(ed) => {
-            fnv_mix(&mut h, &[0xCC, 3]);
-            fnv_mix(&mut h, ed.text.as_bytes());
-            fnv_mix(&mut h, &ed.cursor_byte.to_le_bytes());
-        }
+        P::Selection { .. } | P::Footnote { .. } => hash_px_rect(&mut h, sel_anchor),
+        P::Highlight { .. } => hash_px_rect(&mut h, hl_anchor),
+        P::None | P::NoteEditor(_) => {}
     }
     h
 }
 
-fn hash_full_opaque_overlay(
-    canvas: GfxCanvasRect,
-    chrome: &GfxChromeState,
-    settings: &Settings,
-) -> u64 {
+fn hash_full_opaque_overlay(canvas: GfxCanvasRect, chrome: &GfxChromeState) -> u64 {
     let mut h = 0x517cc1b727220a95u64;
     fnv_mix(&mut h, &canvas.full_w_px.to_le_bytes());
     fnv_mix(&mut h, &canvas.full_h_px.to_le_bytes());
-    fnv_mix(&mut h, &chrome.chrome_signature(settings).to_le_bytes());
+    fnv_mix(&mut h, &chrome.full_overlay_signature().to_le_bytes());
     h
 }

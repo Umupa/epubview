@@ -4,9 +4,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use crate::annotations::{AnnotationManager, export};
-use crate::app::{App, AppOptions};
+use crate::app::{App, AppOptions, NextBook, ReadingEnd};
 use crate::epub::EpubBook;
-use crate::gfx::{self, protocol::TransferMedium};
+use crate::gfx::{self, font_store, protocol::TransferMedium};
 use crate::layout::AmbiguousWidthOption;
 use crate::settings::RenderMode;
 use crate::state::StateStore;
@@ -286,11 +286,37 @@ pub fn run() -> ExitCode {
                 }
             };
 
-            if let Err(err) =
-                App::run_with_options(book_path, book, open_us, state_store, session, options)
-            {
-                eprintln!("{prog}: {err}");
-                return ExitCode::FAILURE;
+            let mut options = options;
+            let mut store = state_store;
+            let mut reading = NextBook {
+                path: book_path,
+                book,
+                open_us,
+            };
+            let farewell = loop {
+                let NextBook {
+                    path,
+                    book,
+                    open_us,
+                } = reading;
+                match App::run_with_options(path, book, open_us, store, &session, &options) {
+                    Ok(ReadingEnd::NextBook(next)) => reading = *next,
+                    Ok(ReadingEnd::Closed(line)) => break line,
+                    Err(err) => {
+                        font_store::shutdown();
+                        drop(session);
+                        eprintln!("{prog}: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                // `--chapter` was about the book named on the command line.
+                options.chapter_override = None;
+                store = StateStore::load_default();
+            };
+            font_store::shutdown();
+            drop(session);
+            if !farewell.is_empty() {
+                print_dim_hint(&farewell);
             }
             ExitCode::SUCCESS
         }

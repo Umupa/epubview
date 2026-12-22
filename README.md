@@ -9,7 +9,8 @@ Minimalist, high-performance terminal EPUB reader written in Rust, available as 
   - **Text mode (cross-terminal)**: Fast diff-based cell renderer with synchronized updates (`?2026h/l`), OSC 10/11 palette adaptation, and automatic fallback on text-only terminals.
 - **Paged & Smooth Scroll Modes**: Instant switching (`m`) while preserving the exact reading anchor across layout changes and resizes.
 - **Typography & CJK Support**: Kinsoku line-breaking rules, full/half-width handling, configurable measure, line height, paragraph spacing, justification, and auto/single/double column spreads.
-- **Navigation & Annotations**: Table of contents sidebar, text selection with mouse drag, 4-color highlights, notes with margin indicators, automatic relocation across revised EPUBs, and Markdown export.
+- **Navigation & Annotations**: Whole-book search, jump history, footnotes that open in place, a bookshelf, mouse or keyboard selection, highlights in 4 colors and 3 styles, notes, automatic relocation across revised EPUBs, and Markdown export.
+- **Themes**: White, sepia, green and dark pages, matched to the terminal by default and restored on exit.
 - **Fast Startup & Low Latency**: Lazy chapter loading, background neighbor prefetching, cached layouts, and zero-allocation hot paths.
 
 ## Installation
@@ -58,41 +59,72 @@ epv --probe-gfx               # Probe Kitty graphics protocol support
 
 ## Keybindings
 
-### Reading & Navigation
+Press `?` in the app for the same list.
+
+### Moving
 
 | Key | Action |
 | --- | --- |
-| `Space`, `Right`, `l`, `j`, `Down`, `PgDn` | Next page (Paged) / scroll down (Scroll) |
-| `Shift+Space`, `Left`, `h`, `k`, `Up`, `b`, `PgUp` | Previous page (Paged) / scroll up (Scroll) |
-| `Ctrl+d` / `Ctrl+u` | Half-page down / up (Scroll mode) |
+| `Space`, `→`, `l`, `PgDn` / `←`, `h`, `b`, `PgUp` | Next / previous page |
+| `j` / `k` | Down / up one line when scrolling, one page otherwise |
+| `Ctrl+d` / `Ctrl+u` | Half a page when scrolling |
 | `{` / `}` | Previous / next chapter |
-| `g` / `Home`, `G` / `End` | Jump to chapter start / end |
-| `m` | Toggle Paged / Scroll reading mode |
-| `Ctrl+l` | Force full screen redraw |
-| `q` | Quit |
+| `g` / `G` | Chapter start / end |
+| `o` / `O` | Back / forward through jumps (`Backspace` also goes back) |
+| `:` | Go to a percentage |
 
-### Panels & Preferences
+### Finding
 
 | Key | Action |
 | --- | --- |
-| `Tab` or `t` | Toggle Table of Contents sidebar |
-| `i` | Toggle Annotations sidebar |
-| `[` / `]` | Switch between Contents and Notes tabs |
-| `,` or `s` | Open Preferences panel |
-| `?` | Toggle compact help card |
+| `/` | Search the whole book, results update as you type |
+| `n` / `N` | Next / previous match, `Esc` ends the search |
+| `Tab` | Contents (`[` `]` switches between contents and notes) |
+| `i` | Notes |
+| `B` | Books: recently read, then other EPUBs in the same folders |
+| `f` / `F`, `Enter` | Pick a link on the page and open it; note markers open in place |
 
-### Selection & Annotations
+### Highlights and notes
 
-| Input | Action |
+Select with the mouse, or press `v` to select the first sentence on the page.
+
+| Key | Action |
 | --- | --- |
-| Mouse drag | Select text (auto-copy configurable in Preferences) |
-| `a` | Highlight current selection |
-| `n` | Add or edit note on selection / highlight |
-| `1`–`4` | Change highlight color in popover |
-| `y` | Copy selection or highlighted excerpt |
-| `d` | Delete highlight (or confirm delete in Notes list) |
-| `e` | Export annotations to Markdown file (in Notes panel) |
-| `Esc` | Dismiss selection, popover, or panel |
+| `j` / `k` | Move to the next / previous sentence |
+| `J` / `K` | Grow / shrink by a sentence |
+| `h` / `l`, `H` / `L` | Move the end / start by a clause |
+| `p` | Take the whole paragraph |
+| `1`–`4` | Highlight in a color, `a` reuses the last one |
+| `s` | Switch between marker, wave and line |
+| `n` | Write a note (`Enter` or `Esc` saves, `Ctrl+c` discards) |
+| `y` | Copy |
+| `d` / `u` | Delete / undo |
+
+The same keys work in the notes list, plus `e` to export Markdown.
+
+### Look
+
+| Key | Action |
+| --- | --- |
+| `+` / `-` | Text size (graphics mode) |
+| `<` / `>` | Page width |
+| `T` | Fonts: installed ones, plus free ones to download |
+| `c` | Theme: Auto, White, Sepia, Green, Dark, Terminal |
+| `m` | Pages or scroll |
+| `,` | Settings |
+| `q` | Close what is open, then quit |
+
+## Fonts
+
+`T` lists the usable fonts, each shown in its own face. Source Han Serif, LXGW WenKai, LXGW Neo ZhiSong and Zhuque Fangsong are offered for download when missing. They are open licensed (OFL or IPA), fetched over HTTPS only when chosen, checked against a pinned SHA-256, and kept in `fonts/` inside the state directory; nothing is installed system-wide.
+
+## Language
+
+The interface is in Chinese or English. It follows the system and can be changed in Settings. Punctuation shortcuts also work while a Chinese input method is active, for example `？` for help. Letter shortcuts need the input method in English mode.
+
+## Page Defaults
+
+The default page follows WeRead's reader: PingFang at 20, line height 1.8, a measure of whole characters, justified text, and its white and dark page colors. Settings from version 1 are moved to these defaults once; the old file stays next to it as `settings.v1.json`.
 
 ## State & Environment Variables
 

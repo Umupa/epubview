@@ -747,11 +747,7 @@ impl Viewport {
         self.progress_label_for_columns(1)
     }
 
-    pub fn progress_percent_label(&self, columns: u8) -> String {
-        format!("{}%", self.progress_percent(columns))
-    }
-
-    fn progress_percent(&self, columns: u8) -> u8 {
+    pub fn progress_percent(&self, columns: u8) -> u8 {
         let ch = self.anchor.chapter;
         let (_, total) = self.page_info();
         let right_page =

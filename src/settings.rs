@@ -4,23 +4,28 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::annotations::{HighlightColor, HighlightStyle};
+use crate::i18n::{Language, tr};
 use crate::selection::auto_copy_on_select;
 use crate::state::StateStore;
+use crate::term::theme::Theme;
 use crate::viewport::ReadingMode;
 
-pub const SETTINGS_VERSION: u32 = 1;
-pub const DEFAULT_CONTENT_WIDTH: u16 = 64;
+/// Version 2 moved the reading defaults to a WeRead-like page.
+pub const SETTINGS_VERSION: u32 = 2;
+pub const DEFAULT_CONTENT_WIDTH: u16 = 76;
 pub const MIN_CONTENT_WIDTH: u16 = 40;
 pub const MAX_CONTENT_WIDTH: u16 = 120;
 pub const CONTENT_WIDTH_STEP: u16 = 4;
 
-pub const DEFAULT_GFX_FONT: &str = "Songti SC";
-pub const DEFAULT_GFX_FONT_SIZE: u16 = 19;
+pub const DEFAULT_GFX_FONT: &str = "PingFang SC";
+pub const DEFAULT_GFX_FONT_SIZE: u16 = 20;
 pub const MIN_GFX_FONT_SIZE: u16 = 12;
-pub const MAX_GFX_FONT_SIZE: u16 = 32;
-pub const DEFAULT_GFX_LINE_HEIGHT_TENTHS: u8 = 16;
+pub const MAX_GFX_FONT_SIZE: u16 = 42;
+pub const DEFAULT_GFX_LINE_HEIGHT_TENTHS: u8 = 18;
 pub const MIN_GFX_LINE_HEIGHT_TENTHS: u8 = 13;
-pub const MAX_GFX_LINE_HEIGHT_TENTHS: u8 = 18;
+pub const MAX_GFX_LINE_HEIGHT_TENTHS: u8 = 24;
+pub const MAX_PARAGRAPH_SPACING: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,9 +55,9 @@ impl RenderMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Auto",
-            Self::Graphics => "Graphics",
-            Self::Text => "Text",
+            Self::Auto => tr("Auto", "自动"),
+            Self::Graphics => tr("Graphics", "图形"),
+            Self::Text => tr("Text", "文字"),
         }
     }
 
@@ -114,8 +119,8 @@ impl CjkLetterSpacing {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Normal => "Normal",
-            Self::Wide => "Wide",
+            Self::Normal => tr("Normal", "标准"),
+            Self::Wide => tr("Wide", "宽松"),
         }
     }
 }
@@ -148,9 +153,35 @@ impl ColumnMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Auto",
-            Self::Single => "Single",
-            Self::Double => "Double",
+            Self::Auto => tr("Auto", "自动"),
+            Self::Single => tr("Single", "单栏"),
+            Self::Double => tr("Double", "双栏"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressStyle {
+    #[default]
+    Percent,
+    Pages,
+    Off,
+}
+
+impl ProgressStyle {
+    const ALL: [Self; 3] = [Self::Percent, Self::Pages, Self::Off];
+
+    pub fn step(self, delta: i8) -> Self {
+        let cur = Self::ALL.iter().position(|p| *p == self).unwrap_or(0) as i32;
+        Self::ALL[(cur + delta as i32).rem_euclid(3) as usize]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Percent => tr("Percent", "百分比"),
+            Self::Pages => tr("Pages", "页码"),
+            Self::Off => tr("Off", "关闭"),
         }
     }
 }
@@ -218,6 +249,8 @@ impl LayoutConfig {
 #[serde(default)]
 pub struct Settings {
     pub version: u32,
+    pub language: Language,
+    pub theme: Theme,
     pub render_mode: RenderMode,
     pub reading_mode: ReadingMode,
     pub content_width: u16,
@@ -228,6 +261,9 @@ pub struct Settings {
     pub cjk_letter_spacing: CjkLetterSpacing,
     pub columns: ColumnMode,
     pub show_chapter_title: bool,
+    pub progress: ProgressStyle,
+    pub highlight_color: HighlightColor,
+    pub highlight_style: HighlightStyle,
     pub auto_copy_on_select: bool,
     pub gfx_font: String,
     pub gfx_font_size: u16,
@@ -239,16 +275,21 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: SETTINGS_VERSION,
+            language: Language::Auto,
+            theme: Theme::Auto,
             render_mode: RenderMode::Auto,
             reading_mode: ReadingMode::Paged,
             content_width: DEFAULT_CONTENT_WIDTH,
             line_spacing: LineSpacing::Relaxed,
-            paragraph_spacing: 0,
+            paragraph_spacing: 1,
             first_line_indent: true,
             justify: true,
             cjk_letter_spacing: CjkLetterSpacing::Normal,
             columns: ColumnMode::Auto,
             show_chapter_title: true,
+            progress: ProgressStyle::Percent,
+            highlight_color: HighlightColor::Yellow,
+            highlight_style: HighlightStyle::Marker,
             auto_copy_on_select: auto_copy_on_select(),
             gfx_font: DEFAULT_GFX_FONT.to_string(),
             gfx_font_size: DEFAULT_GFX_FONT_SIZE,
@@ -267,7 +308,7 @@ impl Settings {
         let offset = clamped - MIN_CONTENT_WIDTH;
         let rounded = ((offset + CONTENT_WIDTH_STEP / 2) / CONTENT_WIDTH_STEP) * CONTENT_WIDTH_STEP;
         self.content_width = (MIN_CONTENT_WIDTH + rounded).min(MAX_CONTENT_WIDTH);
-        self.paragraph_spacing = self.paragraph_spacing.min(2);
+        self.paragraph_spacing = self.paragraph_spacing.min(MAX_PARAGRAPH_SPACING);
         if self.gfx_font.trim().is_empty() {
             self.gfx_font = DEFAULT_GFX_FONT.to_string();
         }
@@ -297,6 +338,19 @@ impl Settings {
         ) as u8;
     }
 
+    /// Replaces page typography with the current defaults, leaving everything else alone.
+    pub fn adopt_default_typography(&mut self) {
+        let d = Self::default();
+        self.gfx_font = d.gfx_font;
+        self.gfx_font_size = d.gfx_font_size;
+        self.gfx_line_height_tenths = d.gfx_line_height_tenths;
+        self.content_width = d.content_width;
+        self.line_spacing = d.line_spacing;
+        self.paragraph_spacing = d.paragraph_spacing;
+        self.first_line_indent = d.first_line_indent;
+        self.justify = d.justify;
+    }
+
     pub fn layout_config(&self) -> LayoutConfig {
         LayoutConfig {
             line_spacing: self.line_spacing,
@@ -315,7 +369,8 @@ impl Settings {
     }
 
     pub fn step_paragraph_spacing(&mut self, delta: i8) {
-        let next = (self.paragraph_spacing as i16 + delta as i16).clamp(0, 2);
+        let next =
+            (self.paragraph_spacing as i16 + delta as i16).clamp(0, MAX_PARAGRAPH_SPACING as i16);
         self.paragraph_spacing = next as u8;
     }
 }
@@ -342,8 +397,17 @@ impl SettingsStore {
             .ok()
             .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
             .unwrap_or_default();
+        let migrated = settings.version < 2;
+        if migrated {
+            settings.adopt_default_typography();
+        }
         settings.sanitize();
-        Self { dir, settings }
+        let store = Self { dir, settings };
+        // Keep the old file: the migration overrides typography the reader chose earlier.
+        if migrated && fs::copy(&path, store.dir.join("settings.v1.json")).is_ok() {
+            let _ = store.save();
+        }
+        store
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -375,9 +439,9 @@ mod tests {
         let dir = tmp.path().join("state");
 
         let mut store = SettingsStore::load_from_dir(dir.clone());
-        assert_eq!(store.settings.content_width, 64);
+        assert_eq!(store.settings.content_width, DEFAULT_CONTENT_WIDTH);
         assert_eq!(store.settings.line_spacing, LineSpacing::Relaxed);
-        assert_eq!(store.settings.paragraph_spacing, 0);
+        assert_eq!(store.settings.paragraph_spacing, 1);
         assert!(store.settings.first_line_indent);
         assert!(store.settings.justify);
         assert!(store.settings.show_chapter_title);
@@ -396,13 +460,13 @@ mod tests {
 
         fs::write(
             dir.join("settings.json"),
-            r#"{"version": 1, "content_width": 80}"#,
+            r#"{"version": 2, "content_width": 80}"#,
         )
         .unwrap();
         let from_old = SettingsStore::load_from_dir(dir.clone());
         assert_eq!(from_old.settings.content_width, 80);
         assert_eq!(from_old.settings.line_spacing, LineSpacing::Relaxed);
-        assert_eq!(from_old.settings.paragraph_spacing, 0);
+        assert_eq!(from_old.settings.paragraph_spacing, 1);
         assert!(from_old.settings.first_line_indent);
         assert!(from_old.settings.justify);
         assert!(from_old.settings.show_chapter_title);
@@ -416,7 +480,10 @@ mod tests {
         let from_future = SettingsStore::load_from_dir(dir);
         assert_eq!(from_future.settings.version, SETTINGS_VERSION);
         assert_eq!(from_future.settings.content_width, MAX_CONTENT_WIDTH);
-        assert_eq!(from_future.settings.paragraph_spacing, 2);
+        assert_eq!(
+            from_future.settings.paragraph_spacing,
+            MAX_PARAGRAPH_SPACING
+        );
     }
 
     #[test]
@@ -444,11 +511,12 @@ mod tests {
         let loaded = SettingsStore::load_from_dir(dir.clone());
         assert_eq!(loaded.settings.version, SETTINGS_VERSION);
         assert_eq!(loaded.settings.reading_mode, ReadingMode::Scroll);
-        assert_eq!(loaded.settings.content_width, 72);
-        assert_eq!(loaded.settings.line_spacing, LineSpacing::Compact);
-        assert_eq!(loaded.settings.paragraph_spacing, 2);
-        assert!(!loaded.settings.first_line_indent);
-        assert!(!loaded.settings.justify);
+        assert_eq!(loaded.settings.content_width, DEFAULT_CONTENT_WIDTH);
+        assert!(dir.join("settings.v1.json").exists());
+        assert_eq!(loaded.settings.line_spacing, LineSpacing::Relaxed);
+        assert_eq!(loaded.settings.paragraph_spacing, 1);
+        assert!(loaded.settings.first_line_indent);
+        assert!(loaded.settings.justify);
         assert_eq!(loaded.settings.cjk_letter_spacing, CjkLetterSpacing::Wide);
         assert_eq!(loaded.settings.columns, ColumnMode::Single);
         assert!(!loaded.settings.show_chapter_title);
@@ -461,10 +529,10 @@ mod tests {
         .unwrap();
         let from_v0 = SettingsStore::load_from_dir(dir.clone());
         assert_eq!(from_v0.settings.version, SETTINGS_VERSION);
-        assert_eq!(from_v0.settings.content_width, 60);
+        assert_eq!(from_v0.settings.content_width, DEFAULT_CONTENT_WIDTH);
         assert_eq!(from_v0.settings.reading_mode, ReadingMode::Paged);
         assert_eq!(from_v0.settings.line_spacing, LineSpacing::Relaxed);
-        assert_eq!(from_v0.settings.paragraph_spacing, 0);
+        assert_eq!(from_v0.settings.paragraph_spacing, 1);
         assert!(from_v0.settings.first_line_indent);
         assert!(from_v0.settings.justify);
         assert!(from_v0.settings.show_chapter_title);

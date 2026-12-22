@@ -1,6 +1,8 @@
+mod reader;
+
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -8,8 +10,12 @@ use crossterm::event::{
     MouseEventKind,
 };
 
-use crate::annotations::{AnnotationManager, HighlightColor, doc_span_to_text_positions, export};
-use crate::doc::StyleFlags;
+use crate::annotations::{
+    AnnotationManager, HighlightColor, HighlightStyle, doc_span_to_text_positions, export,
+};
+use crate::app::reader::ReaderState;
+pub use crate::app::reader::{NextBook, ReadingEnd};
+use crate::doc::{ChapterDoc, StyleFlags};
 use crate::epub::EpubBook;
 #[cfg(target_os = "macos")]
 use crate::gfx::backend::{GfxBackend, GfxCanvasRect, GfxFrameResult};
@@ -17,7 +23,11 @@ use crate::gfx::backend::{GfxBackend, GfxCanvasRect, GfxFrameResult};
 use crate::gfx::chrome::{
     GfxAnnEntry, GfxChromeState, GfxPanelSnapshot, GfxPopoverSnapshot, GfxTocEntry, rect_contains,
 };
+#[cfg(target_os = "macos")]
+use crate::gfx::coretext::PxRect;
+use crate::gfx::font_store;
 use crate::gfx::protocol::{PixelGeometry, TransferMedium};
+use crate::i18n::{self, tr};
 use crate::layout::{LinePrefix, VisualLineKind, WidthPolicy, contains_cjk};
 use crate::perf::{FrameMetrics, PerfLogger};
 use crate::selection::{
@@ -31,14 +41,18 @@ use crate::term::TerminalSession;
 use crate::term::clipboard::{SystemClipboard, copy_text};
 use crate::term::grid::{CellAttrs, CellStyle, FrameRenderer};
 use crate::term::palette::{Color, Palette};
-use crate::term::probe::{self, SizeTracker};
+use crate::term::probe::{self, ProbeResult, SizeTracker};
+use crate::term::theme;
 use crate::toc_ui::{TocLayoutMode, TocState, TocVisualRow, WIDE_SCREEN_COLS};
-use crate::ui::annotation_list::{AnnotationListState, TabBarHit, paint_panel_tabs};
+use crate::ui::annotation_list::{
+    AnnotationListState, TabBarHit, paint_panel_tabs, untitled_chapter,
+};
 use crate::ui::help::{HelpAction, HelpState};
+use crate::ui::picker::{PickerEvent, PickerState, paint_picker};
 use crate::ui::popover::{
     AnchorRect, NoteEditor, NoteKeyResult, NoteTarget, PopoverHitAction, PopoverHitMap,
-    PopoverState, note_editor_inner_width, paint_highlight_popover, paint_note_editor,
-    paint_selection_popover,
+    PopoverState, note_editor_inner_width, paint_footnote, paint_highlight_popover,
+    paint_note_editor, paint_selection_popover,
 };
 use crate::ui::settings_ui::{SettingsAction, SettingsOverlayState};
 use crate::ui::toast::ToastState;
@@ -49,7 +63,7 @@ use crate::viewport::{ReadingAnchor, ReadingMode, Viewport};
 pub const MIN_TERMINAL_COLS: u16 = 20;
 pub const MIN_TERMINAL_ROWS: u16 = 5;
 pub const COLUMN_GAP: u16 = 6;
-const TOP_MARGIN: u16 = 1;
+const TOP_MARGIN: u16 = 2;
 const BOTTOM_MARGIN: u16 = 1;
 const RESIZE_SETTLE_MS: u64 = 40;
 const IDLE_POLL_MS: u64 = 100;
@@ -71,11 +85,11 @@ pub fn paint_too_small(
         return;
     }
     let msg = if cols >= 16 {
-        "Window too small"
+        tr("Window too small", "窗口太小了")
     } else if cols >= 9 {
-        "Too small"
+        tr("Too small", "太小了")
     } else if cols >= 5 {
-        "Small"
+        tr("Small", "太小")
     } else {
         "…"
     };
@@ -245,7 +259,7 @@ pub struct AppOptions {
 fn startup_gfx_fallback_notice(effective_render: RenderMode, gfx_capable: bool) -> Option<Toast> {
     if effective_render == RenderMode::Graphics && !gfx_capable {
         Some(Toast::right_hint(
-            "Graphics unsupported",
+            tr("Graphics unsupported", "终端不支持图形模式"),
             Duration::from_millis(1200),
         ))
     } else {
@@ -315,34 +329,19 @@ pub struct App {
     last_activity: Instant,
     chrome_faded: bool,
     state_dirty_since: Option<Instant>,
+    x: ReaderState,
 }
 
 impl App {
-    pub fn run(
-        book_path: PathBuf,
-        book: EpubBook,
-        open_us: u64,
-        state_store: StateStore,
-        session: TerminalSession,
-    ) -> io::Result<()> {
-        Self::run_with_options(
-            book_path,
-            book,
-            open_us,
-            state_store,
-            session,
-            AppOptions::default(),
-        )
-    }
-
+    /// Reads one book until the reader leaves it.
     pub fn run_with_options(
         book_path: PathBuf,
         book: EpubBook,
         open_us: u64,
         mut state_store: StateStore,
-        session: TerminalSession,
-        options: AppOptions,
-    ) -> io::Result<()> {
+        session: &TerminalSession,
+        options: &AppOptions,
+    ) -> io::Result<ReadingEnd> {
         let mut perf = PerfLogger::from_env();
         if let Some(msg) = session.probe.effective_size().warning_message() {
             perf.log_warning(&msg);
@@ -363,6 +362,7 @@ impl App {
             settings_store.settings.gfx_line_height_tenths = tenths;
         }
         settings_store.settings.sanitize();
+        i18n::set_language(settings_store.settings.language);
 
         let toc = TocState::from_items(&book.toc);
         let annotations =
@@ -393,9 +393,13 @@ impl App {
             initial_mode,
         );
 
-        let text_palette = session.palette;
-        let gfx_palette = Palette::for_graphics(&session.probe);
-        let (gfx_fg, gfx_bg) = Palette::gfx_fg_bg(&session.probe);
+        let theme = settings_store.settings.theme;
+        let colors = theme::resolve(theme, &session.probe);
+        let themed = theme::is_supported(&session.probe) && theme != theme::Theme::Terminal;
+        TerminalSession::set_terminal_colors(themed.then_some((colors.fg, colors.bg)))?;
+        let text_palette = colors.text;
+        let gfx_palette = colors.gfx;
+        let (gfx_fg, gfx_bg) = (colors.fg, colors.bg);
         let sgr_pixel_supported = session.probe.sgr_pixel_1016.is_supported();
         let gfx_pixel_geom = session.probe.pixel_geometry;
 
@@ -412,6 +416,9 @@ impl App {
             .render_mode_override
             .unwrap_or(settings_store.settings.render_mode);
         let gfx_active = effective_render.resolves_to_graphics(gfx_capable);
+        if gfx_capable && let Some(dir) = reader::fonts_dir() {
+            font_store::register_downloaded(&dir);
+        }
 
         let mut viewport = if gfx_active {
             Viewport::new_lazy_for_gfx(
@@ -561,6 +568,7 @@ impl App {
             last_activity: Instant::now(),
             chrome_faded: false,
             state_dirty_since: None,
+            x: ReaderState::new(session.probe.clone(), theme),
         };
 
         if let Some((c, r)) = app.size_tracker.reconcile_winsize(probe::query_winsize()) {
@@ -575,12 +583,25 @@ impl App {
 
         let result = app.event_loop();
         let final_anchor = app.current_anchor();
+        app.record_shelf();
         let _ = app
             .state_store
             .update_and_save(&app.book_path, final_anchor, app.viewport.mode);
         app.annotations.flush_if_dirty();
-        drop(session);
-        result
+        #[cfg(target_os = "macos")]
+        if let Some(gfx) = &mut app.gfx {
+            // The next book draws into the same screen.
+            use std::io::Write;
+            let mut wire = Vec::new();
+            gfx.clear_displayed_images(&mut wire);
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&wire)?;
+            stdout.flush()?;
+        }
+        result.map(|()| match app.x.next_book.take() {
+            Some(next) => ReadingEnd::NextBook(Box::new(next)),
+            None => ReadingEnd::Closed(app.farewell()),
+        })
     }
 
     fn event_loop(&mut self) -> io::Result<()> {
@@ -656,6 +677,11 @@ impl App {
         let mut label: &'static str = "event";
 
         if !batch.is_empty() {
+            // A long silence means the reader walked away, not a very long page.
+            let gap = self.last_activity.elapsed();
+            if gap <= Duration::from_secs(180) {
+                self.x.reading_ms += gap.as_millis() as u64;
+            }
             self.last_activity = Instant::now();
             if self.chrome_faded {
                 self.chrome_faded = false;
@@ -675,7 +701,10 @@ impl App {
                     }
                 }
                 Event::Paste(text) => {
-                    if let PopoverState::NoteEditor(ed) = &mut self.popover {
+                    if let Some(picker) = &mut self.x.picker {
+                        let event = picker.insert_str(&text);
+                        label = self.handle_picker_event(event)?;
+                    } else if let PopoverState::NoteEditor(ed) = &mut self.popover {
                         ed.insert_str(&text);
                         self.dirty = true;
                         label = "note_paste";
@@ -694,18 +723,24 @@ impl App {
                             if self.is_lightbox_open() {
                                 continue;
                             }
+                            let dir = if matches!(mouse.kind, MouseEventKind::ScrollDown) {
+                                1
+                            } else {
+                                -1
+                            };
+                            if let Some(picker) = &mut self.x.picker {
+                                let event = picker.move_cursor(dir as isize);
+                                label = self.handle_picker_event(event)?;
+                                continue;
+                            }
                             if self.gfx_active {
-                                if self.help.is_open
-                                    || self.settings_ui.is_open
-                                    || self.popover.is_note_editor()
-                                {
+                                if self.help.is_open {
+                                    self.scroll_gfx_help(dir as isize);
                                     continue;
                                 }
-                                let dir = if matches!(mouse.kind, MouseEventKind::ScrollDown) {
-                                    1
-                                } else {
-                                    -1
-                                };
+                                if self.settings_ui.is_open || self.popover.is_note_editor() {
+                                    continue;
+                                }
                                 let geom = self.geometry();
                                 let wheel_in_toc = self.toc.is_open
                                     && (geom.toc.mode == TocLayoutMode::Overlay
@@ -733,11 +768,6 @@ impl App {
                             } else if self.popover.is_note_editor() {
                                 continue;
                             } else {
-                                let dir = if matches!(mouse.kind, MouseEventKind::ScrollDown) {
-                                    1
-                                } else {
-                                    -1
-                                };
                                 let geom = self.geometry();
                                 let wheel_in_toc = self.toc.is_open
                                     && (geom.toc.mode == TocLayoutMode::Overlay
@@ -798,8 +828,12 @@ impl App {
         }
 
         if reader_wheel_delta != 0 {
-            if matches!(self.popover, PopoverState::Highlight { .. }) {
+            if matches!(
+                self.popover,
+                PopoverState::Highlight { .. } | PopoverState::Footnote { .. }
+            ) {
                 self.popover = PopoverState::None;
+                self.selection = None;
                 self.dirty = true;
             }
             self.handle_reader_wheel(reader_wheel_delta)?;
@@ -922,7 +956,11 @@ impl App {
         Ok(())
     }
 
-    fn handle_key(&mut self, key: KeyEvent) -> io::Result<&'static str> {
+    fn handle_key(&mut self, mut key: KeyEvent) -> io::Result<&'static str> {
+        let typing = self.popover.is_note_editor() || self.x.picker.is_some();
+        if !typing && let KeyCode::Char(c) = key.code {
+            key.code = KeyCode::Char(i18n::ascii_punctuation(c));
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
         if self.popover.is_note_editor() {
@@ -969,6 +1007,9 @@ impl App {
             }
             return Ok("redraw");
         }
+        if self.x.picker.is_some() {
+            return self.handle_picker_key(key);
+        }
         if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
             if self.copy_active_selection()? {
                 return Ok("copy");
@@ -988,6 +1029,9 @@ impl App {
             return Ok("lightbox_noop");
         }
 
+        if self.help.is_open && self.gfx_active && self.scroll_gfx_help_key(key) {
+            return Ok("help_scroll");
+        }
         if self.help.is_open {
             return Ok(match self.help.handle_key(key, self.cols, self.rows) {
                 HelpAction::Closed => {
@@ -1004,6 +1048,8 @@ impl App {
         if self.settings_ui.is_open {
             if matches!(key.code, KeyCode::Char('?')) && !ctrl {
                 self.settings_ui.close();
+                self.help.gfx = self.gfx_active;
+                self.help.intro = self.help_intro();
                 self.help.open();
                 self.mode_toasts.dismiss_first_run_hint();
                 self.dirty = true;
@@ -1018,31 +1064,43 @@ impl App {
             return self.handle_settings_action(act);
         }
 
+        let has_selection = self.selection.is_some_and(|s| !s.dragging);
         if matches!(key.code, KeyCode::Char('q')) && !ctrl {
-            self.quit = true;
-            return Ok("quit");
+            // `q` closes the topmost thing first and quits from the bare page.
+            let covered =
+                has_selection || self.popover.is_open() || (self.toc.is_open && self.toc.focused);
+            if !covered {
+                self.quit = true;
+                return Ok("quit");
+            }
+            return self.handle_key(KeyEvent::from(KeyCode::Esc));
         }
         if matches!(key.code, KeyCode::Char('?')) && !ctrl {
             if self.toc.is_open && self.geometry().toc.mode == TocLayoutMode::Overlay {
                 self.toc.close();
-                self.ann_list.cancel_delete();
             }
             if matches!(self.popover, PopoverState::Highlight { .. }) {
                 self.popover = PopoverState::None;
             }
+            self.help.gfx = self.gfx_active;
+            self.help.intro = self.help_intro();
             self.help.open();
             self.mode_toasts.dismiss_first_run_hint();
             self.dirty = true;
             return Ok("help_open");
         }
-        if matches!(key.code, KeyCode::Char(',') | KeyCode::Char('s')) && !ctrl {
+        let s_opens_settings = !has_selection && !self.popover.is_open();
+        if !ctrl
+            && (key.code == KeyCode::Char(',')
+                || (key.code == KeyCode::Char('s') && s_opens_settings))
+        {
             if self.toc.is_open && self.geometry().toc.mode == TocLayoutMode::Overlay {
                 self.toc.close();
-                self.ann_list.cancel_delete();
             }
             if matches!(self.popover, PopoverState::Highlight { .. }) {
                 self.popover = PopoverState::None;
             }
+            self.settings_store.settings.reading_mode = self.viewport.mode;
             self.settings_ui.open_for_mode(self.gfx_active);
             self.dirty = true;
             return Ok("settings_open");
@@ -1058,7 +1116,6 @@ impl App {
             if !ctrl && matches!(key.code, KeyCode::Char('i')) {
                 if self.panel_tab == PanelTab::Annotations {
                     self.toc.close();
-                    self.ann_list.cancel_delete();
                     self.sync_viewport_geometry()?;
                     self.dirty = true;
                     return Ok("ann_close");
@@ -1126,6 +1183,7 @@ impl App {
                 }
                 KeyCode::Enter => {
                     if let Some((ch, anchor)) = self.toc.selected_target() {
+                        self.remember_position();
                         let target = self.jump_to_chapter_active(ch, anchor.as_deref())?;
                         self.selection = None;
                         if geom.toc.mode == TocLayoutMode::Overlay {
@@ -1150,11 +1208,24 @@ impl App {
             return Ok(lbl);
         }
 
+        if !matches!(key.code, KeyCode::Enter)
+            && matches!(self.popover, PopoverState::Footnote { .. })
+        {
+            self.popover = PopoverState::None;
+            self.selection = None;
+            self.dirty = true;
+            if key.code == KeyCode::Esc {
+                return Ok("footnote_close");
+            }
+        }
+        if let Some(label) = self.handle_reader_key(key)? {
+            return Ok(label);
+        }
+
         match key.code {
             KeyCode::Tab | KeyCode::Char('t') if !ctrl => {
                 if self.toc.is_open {
                     self.toc.close();
-                    self.ann_list.cancel_delete();
                     self.sync_viewport_geometry()?;
                     self.dirty = true;
                     return Ok("toc_close");
@@ -1196,7 +1267,6 @@ impl App {
                 }
                 if self.toc.is_open {
                     self.toc.close();
-                    self.ann_list.cancel_delete();
                     self.sync_viewport_geometry()?;
                     self.dirty = true;
                     return Ok("toc_close");
@@ -1211,20 +1281,12 @@ impl App {
                 }
             }
             KeyCode::Char('m') if !ctrl => {
-                let anchor = self.current_anchor();
-                let next_mode = self.viewport.mode.toggled();
-                if self.gfx_active {
-                    self.viewport.mode = next_mode;
-                    self.viewport.set_anchor_lazy(anchor);
-                } else {
-                    self.viewport.set_mode_at_anchor(next_mode, anchor)?;
-                }
-                self.sync_viewport_geometry_at(anchor)?;
-                self.mode_toasts.trigger_mode_toast(self.viewport.mode);
-                self.selection = None;
-                self.popover = PopoverState::None;
-                self.save_progress_quiet();
-                self.dirty = true;
+                self.set_reading_mode(self.viewport.mode.toggled())?;
+                self.mode_toasts.trigger_label(match self.viewport.mode {
+                    ReadingMode::Paged => tr("Pages", "左右翻页"),
+                    ReadingMode::Scroll => tr("Scroll", "上下滚动"),
+                });
+                self.save_settings();
                 return Ok("mode_toggle");
             }
             KeyCode::Char('{') => {
@@ -1252,6 +1314,7 @@ impl App {
                 }
             }
             KeyCode::Char('g') | KeyCode::Home if !ctrl => {
+                self.remember_position();
                 let ch = self.current_chapter();
                 let target = self.jump_to_chapter_active(ch, None)?;
                 self.sync_gfx_to_anchor(target)?;
@@ -1260,6 +1323,7 @@ impl App {
                 return Ok("chapter_top");
             }
             KeyCode::Char('G') | KeyCode::End if !ctrl => {
+                self.remember_position();
                 if self.gfx_active {
                     let geom = self.geometry();
                     #[cfg(target_os = "macos")]
@@ -1298,9 +1362,16 @@ impl App {
 
     fn handle_paged_key(&mut self, key: KeyEvent) -> io::Result<&'static str> {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let geom = self.geometry();
         let step = geom.columns as usize;
-        match key.code {
+        let code = match key.code {
+            KeyCode::Char('d' | 'f') if ctrl => KeyCode::PageDown,
+            KeyCode::Char('u' | 'b') if ctrl => KeyCode::PageUp,
+            _ if ctrl => return Ok("noop"),
+            code => code,
+        };
+        match code {
             KeyCode::Char(' ') if shift => {
                 let moved = if self.gfx_active {
                     self.gfx_step_page(false, geom, step)?
@@ -1330,6 +1401,9 @@ impl App {
                     self.save_progress_debounced();
                     self.dirty = true;
                 }
+                if !moved {
+                    self.notice_book_finished();
+                }
                 Ok("next_page")
             }
             KeyCode::PageUp
@@ -1356,8 +1430,35 @@ impl App {
 
     fn handle_scroll_key(&mut self, key: KeyEvent) -> io::Result<&'static str> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let page = match key.code {
+            KeyCode::Char(' ') if !ctrl => Some(!shift),
+            KeyCode::PageDown | KeyCode::Right => Some(true),
+            KeyCode::PageUp | KeyCode::Left => Some(false),
+            KeyCode::Char('l') if !ctrl => Some(true),
+            KeyCode::Char('h' | 'b') if !ctrl => Some(false),
+            KeyCode::Char('f') if ctrl => Some(true),
+            KeyCode::Char('b') if ctrl => Some(false),
+            _ => None,
+        };
         if self.gfx_active {
             let geom = self.geometry();
+            #[cfg(target_os = "macos")]
+            if let (Some(forward), Some(gfx)) = (page, &mut self.gfx) {
+                if gfx.scroll_page(
+                    &mut self.viewport.window,
+                    &self.settings_store.settings,
+                    geom,
+                    forward,
+                )? {
+                    self.selection = None;
+                    self.dirty = true;
+                    self.save_progress_debounced();
+                } else if forward {
+                    self.notice_book_finished();
+                }
+                return Ok("scroll");
+            }
             #[cfg(target_os = "macos")]
             if let Some(gfx) = &mut self.gfx {
                 let line_px = gfx.line_step_px(&self.settings_store.settings);
@@ -1367,8 +1468,6 @@ impl App {
                     KeyCode::Char('k') | KeyCode::Up if !ctrl => Some(-line_px),
                     KeyCode::Char('d') if ctrl => Some(view_h * 0.5),
                     KeyCode::Char('u') if ctrl => Some(-view_h * 0.5),
-                    KeyCode::Char(' ') | KeyCode::PageDown if !ctrl => Some(view_h * 0.9),
-                    KeyCode::PageUp | KeyCode::Char('b') if !ctrl => Some(-view_h * 0.9),
                     _ => None,
                 };
                 if let Some(d) = delta_px {
@@ -1382,6 +1481,8 @@ impl App {
                         self.dirty = true;
                         if gfx.cur_chapter != prev_ch {
                             self.save_progress_quiet();
+                        } else {
+                            self.save_progress_debounced();
                         }
                     }
                     return Ok("scroll");
@@ -1398,9 +1499,7 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up if !ctrl => Some(-1),
             KeyCode::Char('d') if ctrl => Some(half),
             KeyCode::Char('u') if ctrl => Some(-half),
-            KeyCode::Char(' ') | KeyCode::PageDown if !ctrl => Some(full),
-            KeyCode::PageUp | KeyCode::Char('b') if !ctrl => Some(-full),
-            _ => None,
+            _ => page.map(|forward| if forward { full } else { -full }),
         };
 
         if let Some(d) = delta {
@@ -1409,6 +1508,8 @@ impl App {
                 self.dirty = true;
                 if self.viewport.current_chapter() != prev_ch {
                     self.save_progress_quiet();
+                } else {
+                    self.save_progress_debounced();
                 }
             }
             return Ok("scroll");
@@ -1433,6 +1534,9 @@ impl App {
             row,
             ..mouse
         };
+        if self.x.picker.is_some() {
+            return self.handle_picker_mouse(mouse.kind, (col, row), (px_x, px_y));
+        }
         if self.gfx_active {
             if let Some(lbl) = self.handle_gfx_modal_mouse(mouse.kind, px_x, px_y)? {
                 return Ok(lbl);
@@ -1509,6 +1613,7 @@ impl App {
                                     if let Some((ch, anchor)) =
                                         self.toc.target_for_node(vrow.node_idx)
                                     {
+                                        self.remember_position();
                                         self.viewport.jump_to_chapter(ch, anchor.as_deref())?;
                                         let target = self.viewport.anchor();
                                         self.selection = None;
@@ -1700,7 +1805,13 @@ impl App {
                     &mut clip,
                 )? {
                     ReleaseOutcome::Cleared => {
-                        if let Some((ch, hit)) = self.hit_test_body(col, row, px_x, px_y, false)
+                        let hit = self.hit_test_body(col, row, px_x, px_y, false);
+                        if let Some((ch, h)) = hit
+                            && self.follow_link_at(ch, h.byte_start)?
+                        {
+                            return Ok("link_click");
+                        }
+                        if let Some((ch, hit)) = hit
                             && let Some(hl) =
                                 self.annotations.hit_test(ch, hit.byte_start, hit.byte_end)
                         {
@@ -1768,11 +1879,26 @@ impl App {
             (&self.last_visible_rows, geom.reader_x)
         };
 
-        let srow = *rows_slice.get(body_row)?;
+        // Double spacing leaves blank rows between lines; aim at the text next to them.
+        let has_text = |row: usize| match rows_slice.get(row) {
+            Some(&ScreenRow::ChapterLine {
+                chapter_idx,
+                line_idx,
+            }) => self
+                .viewport
+                .window
+                .layout_ref(chapter_idx)
+                .is_some_and(|l| !l.line_cells(line_idx).is_empty()),
+            _ => false,
+        };
+        let body_row = [Some(body_row), body_row.checked_sub(1), Some(body_row + 1)]
+            .into_iter()
+            .flatten()
+            .find(|&r| has_text(r))?;
         let ScreenRow::ChapterLine {
             chapter_idx,
             line_idx,
-        } = srow
+        } = *rows_slice.get(body_row)?
         else {
             return None;
         };
@@ -1844,20 +1970,43 @@ impl App {
     fn save_progress_quiet(&mut self) {
         let anchor = self.current_anchor();
         self.state_dirty_since = None;
+        self.record_shelf();
         let _ = self
             .state_store
             .update_and_save(&self.book_path, anchor, self.viewport.mode);
     }
 
+    fn record_shelf(&mut self) {
+        self.state_store.add_reading_time(self.x.reading_ms / 1000);
+        self.x.reading_ms %= 1000;
+        let percent = self.current_percent(self.geometry().columns);
+        let title = self.viewport.window.book.title().to_owned();
+        self.state_store
+            .record_shelf(&self.book_path, &title, percent);
+    }
+
     #[inline]
     fn geometry(&self) -> Geometry {
-        compute_geometry_with_settings(
+        let mut geom = compute_geometry_with_settings(
             self.cols,
             self.rows,
             self.toc.is_open,
             &self.settings_store.settings,
             self.viewport.mode,
-        )
+        );
+        // A lone cover belongs in the middle, not on the left page of an empty spread.
+        if let Some(right_x) = geom.reader_right_x
+            && self
+                .viewport
+                .window
+                .doc_ref(self.current_chapter())
+                .is_some_and(ChapterDoc::is_cover_page)
+        {
+            geom.reader_x = (geom.reader_x + right_x) / 2;
+            geom.reader_right_x = None;
+            geom.columns = 1;
+        }
+        geom
     }
 
     fn sync_viewport_geometry(&mut self) -> io::Result<()> {
@@ -1893,6 +2042,10 @@ impl App {
                 self.dirty = true;
                 Ok("settings_nav")
             }
+            SettingsAction::OpenFonts => {
+                self.settings_ui.close();
+                Ok(self.open_fonts())
+            }
             SettingsAction::Closed => {
                 self.dirty = true;
                 Ok("settings_close")
@@ -1901,12 +2054,18 @@ impl App {
                 layout_changed,
                 render_mode_changed,
             } => {
+                i18n::set_language(self.settings_store.settings.language);
+                self.apply_theme()?;
+                let wanted_mode = self.settings_store.settings.reading_mode;
+                if wanted_mode != self.viewport.mode {
+                    self.set_reading_mode(wanted_mode)?;
+                }
                 if render_mode_changed {
                     self.apply_render_mode_change()?;
                 } else if layout_changed {
                     self.sync_viewport_geometry()?;
                 }
-                let _ = self.settings_store.save();
+                self.save_settings();
                 self.dirty = true;
                 Ok("settings_change")
             }
@@ -1950,6 +2109,11 @@ impl App {
         } else {
             self.renderer.present(&mut stdout)?
         };
+        if let Some((col, row)) = self.x.caret {
+            use std::io::Write;
+            write!(stdout, "\x1b[{};{}H", row + 1, col + 1)?;
+            stdout.flush()?;
+        }
         let write_us = t_write.elapsed().as_micros() as u64;
 
         let (parse_us, mut layout_us) = self.viewport.take_perf_us();
@@ -1992,6 +2156,7 @@ impl App {
             } else {
                 CellAttrs::NONE
             },
+            ..CellStyle::default()
         };
         let faint_style = CellStyle {
             fg: self.palette.faint_fg,
@@ -2001,6 +2166,7 @@ impl App {
             } else {
                 CellAttrs::NONE
             },
+            ..CellStyle::default()
         };
         let chrome_style = if self.chrome_faded && self.palette.has_osc_colors {
             faint_style
@@ -2011,10 +2177,24 @@ impl App {
         self.renderer.grid_mut().clear();
 
         let too_small = is_terminal_too_small(self.cols, self.rows);
+        self.x.caret = None;
+        self.x.picker_hits = Default::default();
+        #[cfg(target_os = "macos")]
+        let gfx_rows = self
+            .gfx
+            .as_ref()
+            .filter(|_| self.gfx_active)
+            .map(GfxBackend::picker_max_rows);
+        #[cfg(not(target_os = "macos"))]
+        let gfx_rows = None;
+        if let Some(picker) = &mut self.x.picker {
+            picker.set_view_rows(gfx_rows.unwrap_or_else(|| PickerState::max_rows_for(self.rows)));
+        }
         let narrow_toc_overlay = self.toc.is_open
             && geom.toc.mode == TocLayoutMode::Overlay
             && !self.help.is_open
-            && !self.settings_ui.is_open;
+            && !self.settings_ui.is_open
+            && self.x.picker.is_none();
 
         if self.gfx_active {
             self.last_popover_hits = PopoverHitMap::default();
@@ -2051,6 +2231,17 @@ impl App {
                 self.last_gfx_raster_us = gfx_res.raster_us;
                 self.last_gfx_encode_us = gfx_res.encode_us;
                 self.last_gfx_cache_hit = gfx_res.cache_hit;
+                self.x.caret = self
+                    .gfx
+                    .as_ref()
+                    .and_then(|g| g.ui_hits.caret_px)
+                    .map(|(x, y)| {
+                        let g = self.gfx_pixel_geom;
+                        (
+                            (x / g.cell_w.max(1) as f64) as u16,
+                            (y / g.cell_h.max(1) as f64) as u16,
+                        )
+                    });
             }
             return Ok(());
         }
@@ -2098,13 +2289,7 @@ impl App {
         };
 
         if self.settings_store.settings.show_chapter_title {
-            let ch = self.viewport.current_chapter();
-            let raw_title = self.viewport.window.book.chapter_title(ch);
-            let title = if raw_title.is_empty() {
-                self.viewport.window.book.title()
-            } else {
-                raw_title
-            };
+            let title = self.header_title();
             if !title.is_empty() {
                 let area_w = if geom.columns >= 2 {
                     geom.content_width
@@ -2113,9 +2298,8 @@ impl App {
                 } else {
                     geom.content_width
                 };
-                let fitted = truncate_to_width(title, area_w, &self.policy);
-                let title_w = self.policy.str_width(&fitted) as u16;
-                let tx = geom.reader_x + area_w.saturating_sub(title_w) / 2;
+                let fitted = truncate_to_width(&title, area_w, &self.policy);
+                let tx = geom.reader_x;
                 self.renderer.grid_mut().put_str(
                     tx,
                     0,
@@ -2184,10 +2368,12 @@ impl App {
                 .mode_toasts
                 .first_run_hint_label(now)
                 .map(str::to_string)
-                .unwrap_or_else(|| self.viewport.progress_percent_label(geom.columns));
+                .unwrap_or_else(|| self.footer_label(geom.columns));
+            let text_end = geom.reader_right_x.unwrap_or(geom.reader_x) + geom.content_width;
+            let avail = text_end - geom.reader_x;
+            let bottom_right = truncate_to_width(&bottom_right, avail, &self.policy);
             let prog_w = self.policy.str_width(&bottom_right) as u16;
-            let right_margin = if self.cols >= prog_w + 2 { 2 } else { 0 };
-            let prog_x = self.cols.saturating_sub(prog_w + right_margin);
+            let prog_x = text_end.saturating_sub(prog_w);
             let prog_y = self.rows.saturating_sub(1);
             self.renderer.grid_mut().put_str(
                 prog_x,
@@ -2204,9 +2390,10 @@ impl App {
             self.paint_toc(geom);
         }
 
-        if !self.help.is_open && !self.settings_ui.is_open {
+        if self.x.picker.is_none() && !self.help.is_open && !self.settings_ui.is_open {
             self.paint_active_popover(geom, paint_ctx.selection_anchor, paint_ctx.active_hl_anchor);
-            self.mode_toasts.paint_mode_toast(
+            self.x.caret = self.last_popover_hits.caret;
+            self.mode_toasts.paint_label(
                 now,
                 self.renderer.grid_mut(),
                 &self.policy,
@@ -2224,12 +2411,18 @@ impl App {
             );
         }
         if self.help.is_open {
-            self.help.paint(
+            self.help
+                .paint(self.renderer.grid_mut(), &self.policy, &self.palette);
+        }
+        if let Some(picker) = &self.x.picker {
+            let hits = paint_picker(
                 self.renderer.grid_mut(),
-                self.viewport.mode,
+                &picker.view(),
                 &self.policy,
                 &self.palette,
             );
+            self.x.caret = Some(hits.caret);
+            self.x.picker_hits = hits;
         }
 
         Ok(())
@@ -2258,7 +2451,12 @@ impl App {
                 } => {
                     if divider_row == 1 {
                         let ch_title = self.viewport.window.book.chapter_title(chapter_idx);
-                        let label = if ch_title.is_empty() {
+                        let has_heading = self
+                            .viewport
+                            .window
+                            .doc_ref(chapter_idx)
+                            .is_some_and(ChapterDoc::starts_with_heading);
+                        let label = if ch_title.is_empty() || has_heading {
                             "────────".to_string()
                         } else {
                             format!("───  {ch_title}  ───")
@@ -2332,7 +2530,7 @@ impl App {
                             }
 
                             let spans = laid.line_cells(line_idx);
-                            let chapter_hls = self.annotations.resolved_for_chapter(chapter_idx);
+                            let chapter_hls = self.annotations.painted_for_chapter(chapter_idx);
                             let grid = self.renderer.grid_mut();
                             let col_limit = (col_x + content_width + 2).min(self.cols);
                             for span in spans {
@@ -2378,7 +2576,7 @@ impl App {
 
                                 if !chapter_hls.is_empty() {
                                     let mut winning_hl = None;
-                                    for hl in chapter_hls {
+                                    for hl in &chapter_hls {
                                         if span.byte_start < hl.doc_end
                                             && span.byte_end() > hl.doc_start
                                         {
@@ -2420,14 +2618,31 @@ impl App {
                                         }
                                     }
                                     if let Some((hl, is_flash)) = winning_hl {
-                                        let hp = self.palette.highlights[hl.color.index()];
-                                        style.fg = Color::Default;
-                                        if is_flash {
+                                        let hp = self.palette.paint_for(hl);
+                                        if hl.style != HighlightStyle::Marker && !is_flash {
+                                            style.underline = hp.dot_fg;
+                                            style.attrs = style.attrs.union(
+                                                if hl.style == HighlightStyle::Wave {
+                                                    CellAttrs::UNDERCURL
+                                                } else {
+                                                    CellAttrs::UNDERLINE
+                                                },
+                                            );
+                                        } else if hl.search_state().is_some()
+                                            && self.palette.selection_reverse
+                                        {
+                                            style.attrs = style.attrs.union(CellAttrs::REVERSE);
+                                            if hl.search_state() == Some(true) {
+                                                style.attrs = style.attrs.union(CellAttrs::BOLD);
+                                            }
+                                        } else if is_flash {
+                                            style.fg = Color::Default;
                                             style.bg = hp.flash_bg;
                                             if hp.flash_reverse {
                                                 style.attrs = style.attrs.union(CellAttrs::REVERSE);
                                             }
                                         } else {
+                                            style.fg = Color::Default;
                                             style.bg = hp.bg;
                                         }
                                     }
@@ -2580,6 +2795,7 @@ impl App {
     fn tick_ui_timers(&mut self) -> bool {
         let now = Instant::now();
         let mut changed = self.mode_toasts.expire(now);
+        changed |= self.poll_fonts();
 
         if self.palette.has_osc_colors {
             let should_fade = now.saturating_duration_since(self.last_activity)
@@ -2706,7 +2922,7 @@ impl App {
                         &self.palette,
                         anchor,
                         min_x,
-                        !self.settings_store.settings.auto_copy_on_select,
+                        self.settings_store.settings.highlight_color,
                     )
                 } else {
                     PopoverHitMap::default()
@@ -2727,6 +2943,17 @@ impl App {
                     PopoverHitMap::default()
                 }
             }
+            PopoverState::Footnote { text, .. } => match selection_anchor {
+                Some(anchor) => paint_footnote(
+                    self.renderer.grid_mut(),
+                    &self.policy,
+                    &self.palette,
+                    text,
+                    anchor,
+                    min_x,
+                ),
+                None => PopoverHitMap::default(),
+            },
             PopoverState::NoteEditor(ed) => paint_note_editor(
                 self.renderer.grid_mut(),
                 &self.policy,
@@ -2741,7 +2968,6 @@ impl App {
     fn open_annotations_panel(&mut self) -> io::Result<()> {
         if self.toc.is_open && self.panel_tab == PanelTab::Annotations {
             self.toc.close();
-            self.ann_list.cancel_delete();
             self.sync_viewport_geometry()?;
             self.dirty = true;
             return Ok(());
@@ -2750,7 +2976,6 @@ impl App {
         self.panel_tab = PanelTab::Annotations;
         self.toc.is_open = true;
         self.toc.focused = true;
-        self.ann_list.cancel_delete();
         self.gfx_ann_last_cursor = usize::MAX;
         self.sync_viewport_geometry()?;
         let geom = self.geometry();
@@ -2769,7 +2994,6 @@ impl App {
 
     fn switch_panel_tab(&mut self, tab: PanelTab) {
         self.panel_tab = tab;
-        self.ann_list.cancel_delete();
         let geom = self.geometry();
         match tab {
             PanelTab::Toc => {
@@ -2827,42 +3051,76 @@ impl App {
     }
 
     fn action_highlight_selection(&mut self) -> io::Result<&'static str> {
-        self.action_highlight_selection_with_color(HighlightColor::Yellow)
+        let color = self.settings_store.settings.highlight_color;
+        self.action_highlight_selection_with(color, None)
     }
 
-    fn action_highlight_selection_with_color(
+    /// Highlights the selection; the choice becomes the default for the next one.
+    fn action_highlight_selection_with(
         &mut self,
         color: HighlightColor,
+        style: Option<HighlightStyle>,
     ) -> io::Result<&'static str> {
         let Some(sel) = self.selection.filter(|s| !s.dragging) else {
-            self.notice_toast = Some(Toast::right_hint(
-                "Select text first",
-                Duration::from_millis(1500),
+            self.notice(tr(
+                "Select text first, or press v",
+                "先选中文字，或按 v 逐句选",
             ));
-            self.dirty = true;
             return Ok("hl_need_sel");
         };
-        if let Some((ch, start, end, text)) = self.selection_to_annotation_span(sel)
-            && let Ok(ann_id) =
-                self.annotations
-                    .add_highlight(ch, start, end, text, color, String::new())
-        {
-            self.selection = None;
-            self.mode_toasts.clear_copy_flash();
-            self.popover = PopoverState::Highlight { ann_id };
-            self.dirty = true;
-            return Ok("hl_add");
+        let style = style.unwrap_or(self.settings_store.settings.highlight_style);
+        let Some((ch, start, end, text)) = self.selection_to_annotation_span(sel) else {
+            return Ok("noop");
+        };
+        let added = self
+            .annotations
+            .add_highlight(ch, start, end, text, color, String::new())
+            .and_then(|id| self.annotations.set_style(&id, style).map(|_| id));
+        match added {
+            Ok(ann_id) => {
+                self.selection = None;
+                self.mode_toasts.clear_copy_flash();
+                self.popover = PopoverState::Highlight { ann_id };
+                self.remember_highlight_look(color, style);
+                self.dirty = true;
+                Ok("hl_add")
+            }
+            Err(err) => {
+                self.notice(format!("{}: {err}", tr("Highlight failed", "划线没有保存")));
+                Ok("hl_failed")
+            }
         }
-        Ok("noop")
+    }
+
+    fn remember_highlight_look(&mut self, color: HighlightColor, style: HighlightStyle) {
+        let settings = &mut self.settings_store.settings;
+        if (settings.highlight_color, settings.highlight_style) != (color, style) {
+            settings.highlight_color = color;
+            settings.highlight_style = style;
+            self.save_settings();
+        }
+    }
+
+    fn recolor_highlight(&mut self, ann_id: &str, color: HighlightColor) {
+        let _ = self.annotations.set_color(ann_id, color);
+        let style = self.settings_store.settings.highlight_style;
+        self.remember_highlight_look(color, style);
+        self.dirty = true;
+    }
+
+    fn restyle_highlight(&mut self, ann_id: &str, style: HighlightStyle) {
+        let _ = self.annotations.set_style(ann_id, style);
+        let color = self.settings_store.settings.highlight_color;
+        self.remember_highlight_look(color, style);
+        self.dirty = true;
     }
 
     fn action_note_selection(&mut self) -> io::Result<&'static str> {
         let Some(sel) = self.selection.filter(|s| !s.dragging) else {
-            self.notice_toast = Some(Toast::right_hint(
-                "Select text first",
-                Duration::from_millis(1500),
+            self.notice(tr(
+                "Select text first, or press v",
+                "先选中文字，或按 v 逐句选",
             ));
-            self.dirty = true;
             return Ok("note_need_sel");
         };
         if let Some((ch, start, end, text)) = self.selection_to_annotation_span(sel) {
@@ -2905,18 +3163,25 @@ impl App {
                         end,
                         text,
                     } => {
-                        let _ = self.annotations.add_highlight(
-                            chapter,
-                            start,
-                            end,
-                            text,
-                            HighlightColor::Yellow,
-                            note_text,
-                        );
+                        if note_text.is_empty() {
+                            self.dirty = true;
+                            return Ok("note_cancel");
+                        }
+                        let color = self.settings_store.settings.highlight_color;
+                        let style = self.settings_store.settings.highlight_style;
+                        let saved = self
+                            .annotations
+                            .add_highlight(chapter, start, end, text, color, note_text)
+                            .and_then(|id| self.annotations.set_style(&id, style));
+                        if let Err(err) = saved {
+                            self.notice(format!("{}: {err}", tr("Note not saved", "想法没有保存")));
+                        }
                         self.selection = None;
                     }
                     NoteTarget::Existing { ann_id } => {
-                        let _ = self.annotations.set_note(&ann_id, note_text);
+                        if let Err(err) = self.annotations.set_note(&ann_id, note_text) {
+                            self.notice(format!("{}: {err}", tr("Note not saved", "想法没有保存")));
+                        }
                     }
                 }
                 self.dirty = true;
@@ -2938,17 +3203,21 @@ impl App {
             }
             KeyCode::Char(c @ ('1' | '2' | '3' | '4')) if !ctrl => {
                 if let Some(color) = HighlightColor::from_digit(c) {
-                    let _ = self.annotations.set_color(&ann_id, color);
-                    self.dirty = true;
+                    self.recolor_highlight(&ann_id, color);
                 }
                 Ok(Some("hl_color"))
             }
             KeyCode::Char('c') if !ctrl => {
                 if let Some(next) = self.annotations.get(&ann_id).map(|a| a.color.next()) {
-                    let _ = self.annotations.set_color(&ann_id, next);
-                    self.dirty = true;
+                    self.recolor_highlight(&ann_id, next);
                 }
                 Ok(Some("hl_color"))
+            }
+            KeyCode::Char('s') if !ctrl => {
+                if let Some(next) = self.annotations.get(&ann_id).map(|a| a.style.next()) {
+                    self.restyle_highlight(&ann_id, next);
+                }
+                Ok(Some("hl_style"))
             }
             KeyCode::Char('n') if !ctrl => {
                 if let Some(ann) = self.annotations.get(&ann_id).cloned() {
@@ -2971,7 +3240,7 @@ impl App {
                 Ok(Some("hl_copy"))
             }
             KeyCode::Char('d') if !ctrl => {
-                let _ = self.annotations.delete(&ann_id);
+                self.delete_annotation(&ann_id);
                 self.popover = PopoverState::None;
                 self.dirty = true;
                 Ok(Some("hl_delete"))
@@ -3024,18 +3293,28 @@ impl App {
             }
             PopoverHitAction::Delete => {
                 if let PopoverState::Highlight { ann_id } = self.popover.clone() {
-                    let _ = self.annotations.delete(&ann_id);
+                    self.delete_annotation(&ann_id);
                 }
                 self.popover = PopoverState::None;
                 self.dirty = true;
                 Ok("hl_delete")
             }
             PopoverHitAction::PickColor(color) => match self.popover.clone() {
-                PopoverState::Selection => self.action_highlight_selection_with_color(color),
+                PopoverState::Selection => self.action_highlight_selection_with(color, None),
                 PopoverState::Highlight { ann_id } => {
-                    let _ = self.annotations.set_color(&ann_id, color);
-                    self.dirty = true;
+                    self.recolor_highlight(&ann_id, color);
                     Ok("hl_color")
+                }
+                _ => Ok("popover_noop"),
+            },
+            PopoverHitAction::PickStyle(style) => match self.popover.clone() {
+                PopoverState::Selection => {
+                    let color = self.settings_store.settings.highlight_color;
+                    self.action_highlight_selection_with(color, Some(style))
+                }
+                PopoverState::Highlight { ann_id } => {
+                    self.restyle_highlight(&ann_id, style);
+                    Ok("hl_style")
                 }
                 _ => Ok("popover_noop"),
             },
@@ -3051,9 +3330,9 @@ impl App {
             if self.last_popover_hits.outer.contains(col, row) {
                 return Ok(Some("note_click"));
             }
-            self.popover = PopoverState::None;
-            self.dirty = true;
-            return Ok(Some("note_cancel"));
+            return self
+                .handle_note_editor_key(KeyEvent::from(KeyCode::Esc))
+                .map(Some);
         }
 
         if !self.popover.is_open() {
@@ -3064,11 +3343,80 @@ impl App {
             return self.apply_popover_hit_action(action).map(Some);
         }
 
-        if matches!(self.popover, PopoverState::Highlight { .. }) {
+        self.close_page_popover();
+        Ok(None)
+    }
+
+    fn close_page_popover(&mut self) {
+        if matches!(
+            self.popover,
+            PopoverState::Highlight { .. } | PopoverState::Footnote { .. }
+        ) {
             self.popover = PopoverState::None;
             self.dirty = true;
         }
-        Ok(None)
+    }
+
+    fn handle_picker_mouse(
+        &mut self,
+        kind: MouseEventKind,
+        cell: (u16, u16),
+        px: (f64, f64),
+    ) -> io::Result<&'static str> {
+        if !matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
+            return Ok("picker_noop");
+        }
+        let (inside, item) = if self.gfx_active {
+            #[cfg(target_os = "macos")]
+            {
+                let hits = self.gfx.as_ref().map(|g| &g.ui_hits);
+                let within = |r: PxRect| rect_contains(r, px.0, px.1);
+                (
+                    hits.and_then(|h| h.picker_rect).is_some_and(within),
+                    hits.and_then(|h| h.picker_rows.iter().find(|(r, _)| within(*r)))
+                        .map(|(_, i)| *i),
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = px;
+                (false, None)
+            }
+        } else {
+            let hits = &self.x.picker_hits;
+            (
+                hits.outer.contains(cell.0, cell.1),
+                hits.item_at(cell.0, cell.1),
+            )
+        };
+        match item {
+            Some(idx) => self.accept_picker_item(idx),
+            None if inside => Ok("picker_noop"),
+            None => self.handle_picker_event(PickerEvent::Cancel),
+        }
+    }
+
+    fn scroll_gfx_help(&mut self, delta: isize) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(gfx) = &self.gfx {
+            let max = gfx.help_max_scroll();
+            let next = self.help.scroll.saturating_add_signed(delta).min(max);
+            self.dirty |= next != self.help.scroll;
+            self.help.scroll = next;
+            return max > 0;
+        }
+        let _ = delta;
+        false
+    }
+
+    fn scroll_gfx_help_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_gfx_help(1),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_gfx_help(-1),
+            KeyCode::Char(' ') | KeyCode::PageDown => self.scroll_gfx_help(8),
+            KeyCode::PageUp => self.scroll_gfx_help(-8),
+            _ => false,
+        }
     }
 
     fn handle_annotation_list_key(&mut self, key: KeyEvent) -> io::Result<&'static str> {
@@ -3077,17 +3425,11 @@ impl App {
         match key.code {
             KeyCode::Tab | KeyCode::Char('t') if !ctrl => {
                 self.toc.close();
-                self.ann_list.cancel_delete();
                 self.sync_viewport_geometry()?;
                 self.dirty = true;
                 Ok("ann_close")
             }
             KeyCode::Esc => {
-                if self.ann_list.confirm_delete_id.is_some() {
-                    self.ann_list.cancel_delete();
-                    self.dirty = true;
-                    return Ok("ann_del_cancel");
-                }
                 self.toc.close();
                 self.sync_viewport_geometry()?;
                 self.dirty = true;
@@ -3118,33 +3460,68 @@ impl App {
                 Ok("ann_nav")
             }
             KeyCode::Char('d') if !ctrl => {
-                if let Some(id) = self.ann_list.press_delete(self.annotations.annotations()) {
-                    let _ = self.annotations.delete(&id);
-                    self.ann_list.clamp_cursor(self.annotations.len());
-                    self.dirty = true;
-                    return Ok("ann_delete");
+                if let Some(id) = self.selected_annotation_id() {
+                    self.delete_annotation(&id);
                 }
+                Ok("ann_delete")
+            }
+            KeyCode::Char('u') if !ctrl => Ok(self.undo_delete()),
+            KeyCode::Char('n') if !ctrl => {
+                let idx = self.ann_list.cursor;
+                if let Some(ann) = self.annotations.annotations().get(idx).cloned() {
+                    // The editor belongs next to its passage, so go there first.
+                    self.jump_to_annotation_index(idx, geom, true)?;
+                    self.popover = PopoverState::NoteEditor(NoteEditor::for_existing(&ann));
+                }
+                Ok("note_open")
+            }
+            KeyCode::Char(d @ '1'..='4') if !ctrl => {
+                if let (Some(id), Some(color)) =
+                    (self.selected_annotation_id(), HighlightColor::from_digit(d))
+                {
+                    self.recolor_highlight(&id, color);
+                }
+                Ok("hl_color")
+            }
+            KeyCode::Char('s') if !ctrl => {
+                let idx = self.ann_list.cursor;
+                if let Some(a) = self.annotations.annotations().get(idx) {
+                    let (id, next) = (a.id.clone(), a.style.next());
+                    self.restyle_highlight(&id, next);
+                }
+                Ok("hl_style")
+            }
+            KeyCode::Char('y') if !ctrl => {
+                let idx = self.ann_list.cursor;
+                if let Some(a) = self.annotations.annotations().get(idx) {
+                    copy_text(&a.text, &mut io::stdout())?;
+                    self.notice(tr("Copied", "已复制"));
+                }
+                Ok("ann_copy")
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.ann_list.cursor = 0;
+                self.ann_list.scroll_row = 0;
                 self.dirty = true;
-                Ok("ann_del_confirm")
+                Ok("ann_nav")
             }
             KeyCode::Enter => {
-                if let Some(id) = self.ann_list.confirm_delete_id.take() {
-                    let _ = self.annotations.delete(&id);
-                    self.ann_list.clamp_cursor(self.annotations.len());
-                    self.dirty = true;
-                    return Ok("ann_delete");
-                }
                 let idx = self.ann_list.cursor;
                 self.jump_to_annotation_index(idx, geom, false)?;
                 Ok("ann_jump")
             }
             KeyCode::Char('e') if !ctrl => {
-                self.ann_list.cancel_delete();
                 self.export_annotations_in_app();
                 Ok("ann_export")
             }
             _ => Ok("ann_noop"),
         }
+    }
+
+    fn selected_annotation_id(&self) -> Option<String> {
+        self.ann_list
+            .selected_id(self.annotations.annotations())
+            .map(str::to_owned)
     }
 
     fn handle_annotation_list_click(
@@ -3162,7 +3539,6 @@ impl App {
             let rel_row = (row - geom.toc.list_y) as usize;
             if let Some(ann_idx) = self.ann_list.hit_test_row(rel_row) {
                 self.ann_list.cursor = ann_idx;
-                self.ann_list.cancel_delete();
                 self.jump_to_annotation_index(ann_idx, geom, true)?;
                 return Ok("ann_mouse_jump");
             }
@@ -3187,10 +3563,11 @@ impl App {
             self.annotations.ensure_chapter_resolved(&doc);
         }
         let updated = self.annotations.get(&ann.id).cloned().unwrap_or(ann);
+        self.remember_position();
         let target_anchor = if updated.stale {
             let target = self.jump_to_chapter_active(ch, None)?;
             self.notice_toast = Some(Toast::right_hint(
-                "Location outdated",
+                tr("Location outdated", "书的内容变了，原位置找不到"),
                 Duration::from_millis(2000),
             ));
             target
@@ -3238,7 +3615,7 @@ impl App {
     fn export_annotations_in_app(&mut self) {
         if self.annotations.is_empty() {
             self.notice_toast = Some(Toast::left_notice(
-                "No annotations to export",
+                tr("No annotations to export", "还没有可以导出的笔记"),
                 Duration::from_millis(2500),
             ));
             self.dirty = true;
@@ -3250,13 +3627,13 @@ impl App {
         ) {
             Ok((_, display_path)) => {
                 self.notice_toast = Some(Toast::left_notice(
-                    format!("Exported: {display_path}"),
+                    format!("{}: {display_path}", tr("Exported", "已导出")),
                     Duration::from_millis(3500),
                 ));
             }
             Err(err) => {
                 self.notice_toast = Some(Toast::left_notice(
-                    format!("Export failed: {err}"),
+                    format!("{}: {err}", tr("Export failed", "导出失败")),
                     Duration::from_millis(3500),
                 ));
             }
@@ -3271,24 +3648,17 @@ impl App {
         geom: Geometry,
         too_small: bool,
     ) -> GfxChromeState {
-        let header_title = if self.settings_store.settings.show_chapter_title {
-            let ch = self.current_chapter();
-            let raw = self.viewport.window.book.chapter_title(ch);
-            let title = if raw.is_empty() {
-                self.viewport.window.book.title()
-            } else {
-                raw
-            };
-            (!title.is_empty()).then(|| title.to_owned())
-        } else {
-            None
-        };
+        let header_title = self
+            .settings_store
+            .settings
+            .show_chapter_title
+            .then(|| self.header_title());
 
         let footer_right = self
             .mode_toasts
             .first_run_hint_label(now)
             .map(str::to_string)
-            .unwrap_or_else(|| self.current_progress_percent_label(geom.columns));
+            .unwrap_or_else(|| self.footer_label(geom.columns));
 
         let notice_toast = self
             .notice_toast
@@ -3379,7 +3749,7 @@ impl App {
                         prev_ch = Some(ann.chapter);
                         let raw = self.viewport.window.book.chapter_title(ann.chapter);
                         Some(if raw.is_empty() {
-                            format!("Chapter {}", ann.chapter + 1)
+                            untitled_chapter(ann.chapter)
                         } else {
                             raw.to_owned()
                         })
@@ -3394,8 +3764,6 @@ impl App {
                         note: ann.note.clone(),
                         stale: ann.stale,
                         is_cursor: idx == self.ann_list.cursor,
-                        confirm_delete: self.ann_list.confirm_delete_id.as_deref()
-                            == Some(ann.id.as_str()),
                     }
                 })
                 .collect();
@@ -3424,7 +3792,7 @@ impl App {
                 PopoverState::Selection => {
                     if self.selection.is_some_and(|s| !s.dragging) {
                         GfxPopoverSnapshot::Selection {
-                            show_copy: !self.settings_store.settings.auto_copy_on_select,
+                            color: self.settings_store.settings.highlight_color,
                         }
                     } else {
                         GfxPopoverSnapshot::None
@@ -3436,12 +3804,15 @@ impl App {
                     .cloned()
                     .map(|ann| GfxPopoverSnapshot::Highlight { ann })
                     .unwrap_or(GfxPopoverSnapshot::None),
+                PopoverState::Footnote { text, .. } => {
+                    GfxPopoverSnapshot::Footnote { text: text.clone() }
+                }
                 PopoverState::NoteEditor(ed) => GfxPopoverSnapshot::NoteEditor(ed.clone()),
             }
         };
 
         let mode_toast = if !self.help.is_open && !self.settings_ui.is_open {
-            self.mode_toasts.active_mode_toast(now)
+            self.mode_toasts.active_label(now).map(str::to_owned)
         } else {
             None
         };
@@ -3454,7 +3825,10 @@ impl App {
             notice_toast,
             panel,
             help_open: self.help.is_open,
-            reading_mode: self.viewport.mode,
+            help_scroll: self.help.scroll,
+            help_intro: self.help.intro.clone(),
+            picker: self.x.picker.as_ref().map(PickerState::view),
+            settings_confirm_reset: self.settings_ui.confirm_reset,
             settings_open: self.settings_ui.is_open,
             settings_cursor: self.settings_ui.cursor,
             is_wide: self.cols >= WIDE_SCREEN_COLS,
@@ -3599,9 +3973,9 @@ impl App {
                 if inside {
                     return Ok(Some("note_click"));
                 }
-                self.popover = PopoverState::None;
-                self.dirty = true;
-                return Ok(Some("note_cancel"));
+                return self
+                    .handle_note_editor_key(KeyEvent::from(KeyCode::Esc))
+                    .map(Some);
             }
 
             if self.popover.is_open() {
@@ -3612,10 +3986,7 @@ impl App {
                 if let Some(action) = hit_action {
                     return self.apply_popover_hit_action(action).map(Some);
                 }
-                if matches!(self.popover, PopoverState::Highlight { .. }) {
-                    self.popover = PopoverState::None;
-                    self.dirty = true;
-                }
+                self.close_page_popover();
             }
 
             if self.toc.is_open {
@@ -3660,7 +4031,6 @@ impl App {
                         if self.panel_tab == PanelTab::Annotations {
                             if let Some(idx) = ann_idx {
                                 self.ann_list.cursor = idx;
-                                self.ann_list.cancel_delete();
                                 self.jump_to_annotation_index(idx, geom, true)?;
                                 return Ok(Some("ann_mouse_jump"));
                             }
@@ -3678,6 +4048,7 @@ impl App {
                                 return Ok(Some("toc_mouse_fold"));
                             }
                             if let Some((ch, anchor)) = self.toc.target_for_node(row_hit.node_idx) {
+                                self.remember_position();
                                 let target = self.jump_to_chapter_active(ch, anchor.as_deref())?;
                                 self.selection = None;
                                 if geom.toc.mode == TocLayoutMode::Overlay {
@@ -3696,7 +4067,6 @@ impl App {
                         return Ok(Some("toc_click"));
                     } else if geom.toc.mode == TocLayoutMode::Overlay {
                         self.toc.close();
-                        self.ann_list.cancel_delete();
                         self.dirty = true;
                         return Ok(Some("toc_close"));
                     } else if self.toc.focused {
@@ -3745,18 +4115,14 @@ impl App {
         self.viewport.current_chapter()
     }
 
-    fn current_progress_percent_label(&self, columns: u8) -> String {
+    fn current_percent(&self, columns: u8) -> u8 {
         #[cfg(target_os = "macos")]
         if self.gfx_active
             && let Some(gfx) = &self.gfx
         {
-            return gfx.progress_percent_label(
-                &self.viewport.window.book,
-                self.viewport.mode,
-                columns,
-            );
+            return gfx.progress_percent(&self.viewport.window.book, self.viewport.mode, columns);
         }
-        self.viewport.progress_percent_label(columns)
+        self.viewport.progress_percent(columns)
     }
 
     fn sync_gfx_to_anchor(&mut self, anchor: ReadingAnchor) -> io::Result<()> {
@@ -3930,7 +4296,7 @@ impl App {
         if want_gfx == self.gfx_active {
             if requested == RenderMode::Graphics && !self.gfx_capable {
                 self.notice_toast = Some(Toast::right_hint(
-                    "Graphics mode unsupported",
+                    tr("Graphics mode unsupported", "终端不支持图形模式"),
                     Duration::from_millis(2000),
                 ));
             }
@@ -4047,6 +4413,110 @@ mod tests {
     use super::*;
     use crate::settings::DEFAULT_CONTENT_WIDTH;
 
+    /// A text-mode app on a book, with all state under `tmp`.
+    pub(super) fn text_app(tmp: &Path, epub_path: PathBuf, cols: u16, rows: u16) -> App {
+        use crate::annotations::AnnotationStore;
+        use crate::term::probe::resolve_effective_size;
+
+        let state_dir = tmp.join("text_state");
+        let book = EpubBook::open(&epub_path).unwrap();
+        let toc = TocState::from_items(&book.toc);
+        let annotations = AnnotationManager::from_store(AnnotationStore::load_from_state_dir(
+            state_dir.clone(),
+            &epub_path,
+            book.title(),
+            &book.package.author,
+        ));
+        let policy = WidthPolicy::narrow();
+        let settings_store = SettingsStore::load_from_dir(state_dir.clone());
+        let state_store = StateStore::load_from_dir(state_dir);
+        let geom = compute_geometry(cols, rows, false);
+        let viewport = Viewport::new_with_config(
+            book,
+            geom.content_width,
+            geom.view_height,
+            policy.clone(),
+            settings_store.settings.layout_config(),
+            ReadingAnchor::default(),
+            ReadingMode::Paged,
+        )
+        .unwrap();
+        let size_tracker =
+            SizeTracker::from_effective(resolve_effective_size(Some((cols, rows)), None));
+        App {
+            book_path: epub_path,
+            viewport,
+            toc,
+            selection: None,
+            state_store,
+            settings_store,
+            help: HelpState::default(),
+            settings_ui: SettingsOverlayState::default(),
+            mode_toasts: ToastState::new(false),
+            palette: Palette::fallback(),
+            text_palette: Palette::fallback(),
+            gfx_palette: Palette::fallback(),
+            gfx_fg: probe::Rgb {
+                r: 210,
+                g: 212,
+                b: 217,
+            },
+            gfx_bg: probe::Rgb {
+                r: 23,
+                g: 25,
+                b: 29,
+            },
+            gfx_capable: false,
+            gfx_active: false,
+            gfx_medium: TransferMedium::Unsupported,
+            gfx_pixel_geom: PixelGeometry::fallback(cols, rows),
+            sgr_pixel_supported: false,
+            sgr_pixel_active: false,
+            cli_render_override: None,
+            pending_gfx_wire: Vec::new(),
+            last_gfx_layout_us: 0,
+            last_gfx_raster_us: 0,
+            last_gfx_encode_us: 0,
+            last_gfx_cache_hit: false,
+            #[cfg(target_os = "macos")]
+            gfx: None,
+            gfx_toc_scroll: 0,
+            gfx_toc_last_cursor: usize::MAX,
+            gfx_ann_scroll: 0,
+            gfx_ann_last_cursor: usize::MAX,
+            policy,
+            renderer: FrameRenderer::new(cols, rows),
+            perf: PerfLogger::open(&tmp.join("perf.log")),
+            cols,
+            rows,
+            size_tracker,
+            last_visible_rows: Vec::new(),
+            last_visible_rows_right: None,
+            last_toc_rows: Vec::new(),
+            last_click: None,
+            last_wheel_event: None,
+            last_page_flip_wheel: None,
+            resize_settle_at: None,
+            dirty: true,
+            quit: false,
+            annotations,
+            panel_tab: PanelTab::Toc,
+            ann_list: AnnotationListState::default(),
+            last_tab_bar: TabBarHit::default(),
+            popover: PopoverState::None,
+            last_popover_hits: PopoverHitMap::default(),
+            last_note_markers: Vec::new(),
+            flash: None,
+            last_flash_bright: false,
+            notice_toast: None,
+            pending_auto_copy: false,
+            last_activity: Instant::now(),
+            chrome_faded: false,
+            state_dirty_since: None,
+            x: ReaderState::default(),
+        }
+    }
+
     #[test]
     fn narrow_80x24_uses_centered_overlay_and_preserves_content_width() {
         let closed_80 = compute_geometry(80, 24, false);
@@ -4054,7 +4524,7 @@ mod tests {
         assert_eq!(open_80.toc.mode, TocLayoutMode::Overlay);
         assert_eq!(closed_80.content_width, open_80.content_width);
         assert_eq!(closed_80.content_width, DEFAULT_CONTENT_WIDTH);
-        assert_eq!(closed_80.reader_x, 8);
+        assert_eq!(closed_80.reader_x, (80 - DEFAULT_CONTENT_WIDTH) / 2);
         assert_eq!(closed_80.columns, 1);
         assert!(closed_80.reader_x + closed_80.content_width <= 80);
         assert!(open_80.toc.outer_x > 0);
@@ -4129,6 +4599,7 @@ mod tests {
             fg: Color::Default,
             bg: Color::Default,
             attrs: CellAttrs::DIM,
+            ..CellStyle::default()
         };
 
         for (cols, rows, expected_hint) in [
@@ -4305,6 +4776,7 @@ mod tests {
             last_activity: Instant::now(),
             chrome_faded: false,
             state_dirty_since: None,
+            x: ReaderState::default(),
         };
 
         use std::num::NonZeroU16;
@@ -4369,15 +4841,14 @@ mod tests {
             "clicking annotation item in wide sidebar must keep panel focus"
         );
 
+        let before = app.annotations.len();
         assert_eq!(
             app.handle_key(KeyEvent::from(KeyCode::Char('d'))).unwrap(),
-            "ann_del_confirm"
+            "ann_delete"
         );
-        assert!(app.ann_list.confirm_delete_id.is_some());
-        assert_eq!(
-            app.handle_key(KeyEvent::from(KeyCode::Esc)).unwrap(),
-            "ann_del_cancel"
-        );
+        assert_eq!(app.annotations.len(), before - 1);
+        app.handle_key(KeyEvent::from(KeyCode::Char('u'))).unwrap();
+        assert_eq!(app.annotations.len(), before, "undo must bring it back");
         assert!(app.toc.is_open && app.toc.focused);
         assert_eq!(
             app.handle_key(KeyEvent::from(KeyCode::Char('j'))).unwrap(),
@@ -4687,6 +5158,7 @@ mod tests {
             last_activity: Instant::now(),
             chrome_faded: false,
             state_dirty_since: None,
+            x: ReaderState::default(),
         };
 
         app.paint_frame().unwrap();
@@ -5038,6 +5510,7 @@ mod tests {
             last_activity: Instant::now(),
             chrome_faded: false,
             state_dirty_since: None,
+            x: ReaderState::default(),
         };
 
         app.handle_key(KeyEvent::from(KeyCode::Char('m'))).unwrap();
@@ -5336,6 +5809,7 @@ mod tests {
                 last_activity: Instant::now(),
                 chrome_faded: false,
                 state_dirty_since: None,
+                x: ReaderState::default(),
             };
 
             app.paint_frame().unwrap();

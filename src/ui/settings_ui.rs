@@ -1,60 +1,74 @@
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::gfx::fonts::{resolve_font_entry, step_font_family};
+use crate::i18n::tr;
 use crate::layout::WidthPolicy;
 use crate::settings::{
-    MAX_CONTENT_WIDTH, MAX_GFX_FONT_SIZE, MAX_GFX_LINE_HEIGHT_TENTHS, MIN_CONTENT_WIDTH,
-    MIN_GFX_FONT_SIZE, MIN_GFX_LINE_HEIGHT_TENTHS, Settings,
+    MAX_CONTENT_WIDTH, MAX_GFX_FONT_SIZE, MAX_GFX_LINE_HEIGHT_TENTHS, MAX_PARAGRAPH_SPACING,
+    MIN_CONTENT_WIDTH, MIN_GFX_FONT_SIZE, MIN_GFX_LINE_HEIGHT_TENTHS, Settings,
 };
 use crate::term::grid::{CellGrid, CellStyle};
 use crate::term::palette::Palette;
 use crate::toc_ui::WIDE_SCREEN_COLS;
 use crate::ui::{OverlayRect, truncate_to_width};
+use crate::viewport::ReadingMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingItem {
-    RenderMode,
+    Theme,
     GfxFont,
     GfxFontSize,
     GfxLineHeight,
-    ContentWidth,
     LineSpacing,
     ParagraphSpacing,
+    CjkLetterSpacing,
+    ContentWidth,
+    Columns,
     FirstLineIndent,
     Justify,
-    CjkLetterSpacing,
-    Columns,
+    ReadingMode,
     ShowChapterTitle,
+    Progress,
     AutoCopyOnSelect,
+    RenderMode,
+    Language,
     ResetDefaults,
 }
 
 const GFX_ITEMS: &[SettingItem] = &[
-    SettingItem::RenderMode,
+    SettingItem::Theme,
     SettingItem::GfxFont,
     SettingItem::GfxFontSize,
     SettingItem::GfxLineHeight,
-    SettingItem::ContentWidth,
     SettingItem::ParagraphSpacing,
+    SettingItem::ContentWidth,
+    SettingItem::Columns,
     SettingItem::FirstLineIndent,
     SettingItem::Justify,
-    SettingItem::Columns,
+    SettingItem::ReadingMode,
     SettingItem::ShowChapterTitle,
+    SettingItem::Progress,
     SettingItem::AutoCopyOnSelect,
+    SettingItem::RenderMode,
+    SettingItem::Language,
     SettingItem::ResetDefaults,
 ];
 
 const TEXT_ITEMS: &[SettingItem] = &[
-    SettingItem::RenderMode,
-    SettingItem::ContentWidth,
+    SettingItem::Theme,
     SettingItem::LineSpacing,
     SettingItem::ParagraphSpacing,
+    SettingItem::CjkLetterSpacing,
+    SettingItem::ContentWidth,
+    SettingItem::Columns,
     SettingItem::FirstLineIndent,
     SettingItem::Justify,
-    SettingItem::CjkLetterSpacing,
-    SettingItem::Columns,
+    SettingItem::ReadingMode,
     SettingItem::ShowChapterTitle,
+    SettingItem::Progress,
     SettingItem::AutoCopyOnSelect,
+    SettingItem::RenderMode,
+    SettingItem::Language,
     SettingItem::ResetDefaults,
 ];
 
@@ -65,21 +79,33 @@ pub fn visible_setting_items(gfx_active: bool) -> &'static [SettingItem] {
 impl SettingItem {
     pub fn label(self) -> &'static str {
         match self {
-            Self::RenderMode => "Renderer",
-            Self::GfxFont => "Font",
-            Self::GfxFontSize => "Font Size",
-            Self::GfxLineHeight => "Line Height",
-            Self::ContentWidth => "Width",
-            Self::LineSpacing => "Line Gap",
-            Self::ParagraphSpacing => "Para Gap",
-            Self::FirstLineIndent => "Indent",
-            Self::Justify => "Justify",
-            Self::CjkLetterSpacing => "Char Gap",
-            Self::Columns => "Columns",
-            Self::ShowChapterTitle => "Header",
-            Self::AutoCopyOnSelect => "Auto Copy",
-            Self::ResetDefaults => "Reset",
+            Self::Theme => tr("Theme", "主题"),
+            Self::RenderMode => tr("Renderer", "渲染"),
+            Self::GfxFont => tr("Font", "字体"),
+            Self::GfxFontSize => tr("Text size", "字号"),
+            Self::GfxLineHeight => tr("Line height", "行高"),
+            Self::ContentWidth => tr("Page width", "页宽"),
+            Self::LineSpacing => tr("Line spacing", "行距"),
+            Self::ParagraphSpacing => tr("Paragraphs", "段距"),
+            Self::FirstLineIndent => tr("Indent", "首行缩进"),
+            Self::Justify => tr("Justify", "两端对齐"),
+            Self::CjkLetterSpacing => tr("Letter gap", "字距"),
+            Self::Columns => tr("Columns", "分栏"),
+            Self::ReadingMode => tr("Reading", "翻页"),
+            Self::ShowChapterTitle => tr("Header", "顶栏"),
+            Self::Progress => tr("Progress", "进度"),
+            Self::AutoCopyOnSelect => tr("Auto copy", "选中即复制"),
+            Self::Language => tr("Language", "语言"),
+            Self::ResetDefaults => tr("Reset", "恢复默认"),
         }
+    }
+
+    /// Items that open a new visual group.
+    pub fn starts_group(self) -> bool {
+        matches!(
+            self,
+            Self::ContentWidth | Self::ReadingMode | Self::ResetDefaults
+        )
     }
 
     pub fn is_toggle(self) -> bool {
@@ -110,7 +136,7 @@ impl SettingItem {
             Self::ContentWidth => settings.content_width < MAX_CONTENT_WIDTH,
             Self::GfxFontSize => settings.gfx_font_size < MAX_GFX_FONT_SIZE,
             Self::GfxLineHeight => settings.gfx_line_height_tenths < MAX_GFX_LINE_HEIGHT_TENTHS,
-            Self::ParagraphSpacing => settings.paragraph_spacing < 2,
+            Self::ParagraphSpacing => settings.paragraph_spacing < MAX_PARAGRAPH_SPACING,
             Self::ResetDefaults => false,
             _ => true,
         }
@@ -126,6 +152,8 @@ pub enum SettingsAction {
         render_mode_changed: bool,
     },
     Closed,
+    /// Show the list of fonts.
+    OpenFonts,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -134,15 +162,14 @@ enum PanelRow {
     Item(usize),
 }
 
-fn build_panel_rows(item_count: usize) -> Vec<PanelRow> {
-    let mut rows = Vec::with_capacity(item_count + 3);
+fn build_panel_rows(items: &[SettingItem]) -> Vec<PanelRow> {
+    let mut rows = Vec::with_capacity(items.len() + 5);
     rows.push(PanelRow::Blank);
-    for idx in 0..item_count.saturating_sub(1) {
+    for (idx, item) in items.iter().enumerate() {
+        if item.starts_group() {
+            rows.push(PanelRow::Blank);
+        }
         rows.push(PanelRow::Item(idx));
-    }
-    rows.push(PanelRow::Blank);
-    if item_count > 0 {
-        rows.push(PanelRow::Item(item_count - 1));
     }
     rows.push(PanelRow::Blank);
     rows
@@ -154,6 +181,8 @@ pub struct SettingsOverlayState {
     pub cursor: usize,
     pub scroll: usize,
     pub gfx_active: bool,
+    /// Reset was pressed once and waits for a second press.
+    pub confirm_reset: bool,
 }
 
 impl SettingsOverlayState {
@@ -186,6 +215,7 @@ impl SettingsOverlayState {
     }
 
     pub fn close(&mut self) {
+        self.confirm_reset = false;
         self.is_open = false;
     }
 
@@ -195,7 +225,7 @@ impl SettingsOverlayState {
 
     pub fn rect_for_mode(cols: u16, rows: u16, gfx_active: bool) -> OverlayRect {
         let w = 36u16.min(cols.saturating_sub(2)).max(20.min(cols));
-        let desired_h = (visible_setting_items(gfx_active).len() + 3) as u16;
+        let desired_h = build_panel_rows(visible_setting_items(gfx_active)).len() as u16;
         let h = desired_h.min(rows.saturating_sub(2)).max(5.min(rows));
         let x = if cols >= WIDE_SCREEN_COLS {
             cols.saturating_sub(w + 2)
@@ -243,31 +273,42 @@ impl SettingsOverlayState {
             return SettingsAction::Noop;
         };
         self.cursor = item_idx;
-        self.adjust_item(item, delta.unwrap_or(1), settings)
+        match delta {
+            None if item == SettingItem::GfxFont => SettingsAction::OpenFonts,
+            _ => self.adjust_item(item, delta.unwrap_or(1), settings),
+        }
     }
 
     pub fn format_item_value(item: SettingItem, settings: &Settings) -> String {
         match item {
+            SettingItem::Theme => settings.theme.label().to_string(),
+            SettingItem::Language => settings.language.label().to_string(),
             SettingItem::RenderMode => settings.render_mode.label().to_string(),
-            SettingItem::GfxFont => resolve_font_entry(&settings.gfx_font).label.to_string(),
-            SettingItem::GfxFontSize => format!("{}", settings.gfx_font_size),
+            SettingItem::GfxFont => resolve_font_entry(&settings.gfx_font).label().to_string(),
+            SettingItem::GfxFontSize => settings.gfx_font_size.to_string(),
             SettingItem::GfxLineHeight => format!("{:.1}", settings.gfx_line_height()),
-            SettingItem::ContentWidth => format!("{}", settings.content_width),
-            SettingItem::LineSpacing => match settings.line_spacing {
-                crate::settings::LineSpacing::Compact => "1".to_string(),
-                crate::settings::LineSpacing::Relaxed => "2".to_string(),
-            },
-            SettingItem::ParagraphSpacing => format!("{}", settings.paragraph_spacing),
-            SettingItem::FirstLineIndent => String::new(),
-            SettingItem::Justify => String::new(),
-            SettingItem::CjkLetterSpacing => match settings.cjk_letter_spacing {
-                crate::settings::CjkLetterSpacing::Normal => "Normal".to_string(),
-                crate::settings::CjkLetterSpacing::Wide => "Wide".to_string(),
-            },
+            SettingItem::ContentWidth => settings.content_width.to_string(),
+            SettingItem::LineSpacing => settings.line_spacing.label().to_string(),
+            SettingItem::ParagraphSpacing => match settings.paragraph_spacing {
+                0 => tr("Tight", "紧凑"),
+                1 => tr("Normal", "标准"),
+                2 => tr("Loose", "宽松"),
+                _ => tr("Wide", "很宽"),
+            }
+            .to_string(),
+            SettingItem::CjkLetterSpacing => settings.cjk_letter_spacing.label().to_string(),
             SettingItem::Columns => settings.columns.label().to_string(),
-            SettingItem::ShowChapterTitle => String::new(),
-            SettingItem::AutoCopyOnSelect => String::new(),
-            SettingItem::ResetDefaults => String::new(),
+            SettingItem::ReadingMode => match settings.reading_mode {
+                ReadingMode::Paged => tr("Pages", "左右翻页"),
+                ReadingMode::Scroll => tr("Scroll", "上下滚动"),
+            }
+            .to_string(),
+            SettingItem::Progress => settings.progress.label().to_string(),
+            SettingItem::FirstLineIndent
+            | SettingItem::Justify
+            | SettingItem::ShowChapterTitle
+            | SettingItem::AutoCopyOnSelect
+            | SettingItem::ResetDefaults => String::new(),
         }
     }
 
@@ -285,8 +326,54 @@ impl SettingsOverlayState {
         (item.can_decrease(settings), item.can_increase(settings))
     }
 
-    fn adjust_item(&self, item: SettingItem, delta: i8, settings: &mut Settings) -> SettingsAction {
+    pub fn item_label(&self, item: SettingItem) -> &'static str {
+        if item == SettingItem::ResetDefaults && self.confirm_reset {
+            tr("Reset everything?", "再按一次确认恢复")
+        } else {
+            item.label()
+        }
+    }
+
+    fn adjust_item(
+        &mut self,
+        item: SettingItem,
+        delta: i8,
+        settings: &mut Settings,
+    ) -> SettingsAction {
+        if item == SettingItem::ResetDefaults && !self.confirm_reset {
+            self.confirm_reset = true;
+            return SettingsAction::Redraw;
+        }
+        self.confirm_reset = false;
         match item {
+            SettingItem::Theme => {
+                settings.theme = settings.theme.step(delta);
+                SettingsAction::Changed {
+                    layout_changed: false,
+                    render_mode_changed: false,
+                }
+            }
+            SettingItem::Language => {
+                settings.language = settings.language.step(delta);
+                SettingsAction::Changed {
+                    layout_changed: false,
+                    render_mode_changed: false,
+                }
+            }
+            SettingItem::ReadingMode => {
+                settings.reading_mode = settings.reading_mode.toggled();
+                SettingsAction::Changed {
+                    layout_changed: false,
+                    render_mode_changed: false,
+                }
+            }
+            SettingItem::Progress => {
+                settings.progress = settings.progress.step(delta);
+                SettingsAction::Changed {
+                    layout_changed: false,
+                    render_mode_changed: false,
+                }
+            }
             SettingItem::RenderMode => {
                 settings.render_mode = if delta >= 0 {
                     settings.render_mode.next()
@@ -414,6 +501,7 @@ impl SettingsOverlayState {
             SettingItem::ResetDefaults => {
                 let prev_rm = settings.render_mode;
                 let defaults = Settings {
+                    language: settings.language,
                     reading_mode: settings.reading_mode,
                     ..Settings::default()
                 };
@@ -438,7 +526,7 @@ impl SettingsOverlayState {
         rows: u16,
     ) -> SettingsAction {
         let items = visible_setting_items(self.gfx_active);
-        let panel_rows = build_panel_rows(items.len());
+        let panel_rows = build_panel_rows(items);
         let rect = self.rect(cols, rows);
         match key.code {
             KeyCode::Esc | KeyCode::Char(',') | KeyCode::Char('s') | KeyCode::Char('q') => {
@@ -448,6 +536,7 @@ impl SettingsOverlayState {
             KeyCode::Char('j') | KeyCode::Down => {
                 if self.cursor + 1 < items.len() {
                     self.cursor += 1;
+                    self.confirm_reset = false;
                     self.ensure_cursor_visible(rect, &panel_rows);
                     SettingsAction::Redraw
                 } else {
@@ -457,6 +546,7 @@ impl SettingsOverlayState {
             KeyCode::Char('k') | KeyCode::Up => {
                 if self.cursor > 0 {
                     self.cursor -= 1;
+                    self.confirm_reset = false;
                     self.ensure_cursor_visible(rect, &panel_rows);
                     SettingsAction::Redraw
                 } else {
@@ -479,6 +569,9 @@ impl SettingsOverlayState {
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 let item = items[self.cursor.min(items.len() - 1)];
+                if item == SettingItem::GfxFont {
+                    return SettingsAction::OpenFonts;
+                }
                 self.adjust_item(item, 1, settings)
             }
             _ => SettingsAction::Noop,
@@ -493,12 +586,13 @@ impl SettingsOverlayState {
         rows: u16,
     ) -> SettingsAction {
         let items = visible_setting_items(self.gfx_active);
-        let panel_rows = build_panel_rows(items.len());
+        let panel_rows = build_panel_rows(items);
         let rect = self.rect(cols, rows);
         match mouse.kind {
             MouseEventKind::ScrollDown => {
                 if self.cursor + 1 < items.len() {
                     self.cursor += 1;
+                    self.confirm_reset = false;
                     self.ensure_cursor_visible(rect, &panel_rows);
                     SettingsAction::Redraw
                 } else {
@@ -508,6 +602,7 @@ impl SettingsOverlayState {
             MouseEventKind::ScrollUp => {
                 if self.cursor > 0 {
                     self.cursor -= 1;
+                    self.confirm_reset = false;
                     self.ensure_cursor_visible(rect, &panel_rows);
                     SettingsAction::Redraw
                 } else {
@@ -553,7 +648,7 @@ impl SettingsOverlayState {
         palette: &Palette,
     ) {
         let items = visible_setting_items(self.gfx_active);
-        let panel_rows = build_panel_rows(items.len());
+        let panel_rows = build_panel_rows(items);
         let rect = self.rect(grid.cols(), grid.rows());
         self.cursor = self.cursor.min(items.len().saturating_sub(1));
         self.ensure_cursor_visible(rect, &panel_rows);
@@ -597,7 +692,14 @@ impl SettingsOverlayState {
 
             if item == SettingItem::ResetDefaults {
                 let max_w = rect.w.saturating_sub(4);
-                grid.put_str(label_x, y, max_w, item.label(), policy, label_style);
+                grid.put_str(
+                    label_x,
+                    y,
+                    max_w,
+                    self.item_label(item),
+                    policy,
+                    label_style,
+                );
                 continue;
             }
 
@@ -614,6 +716,7 @@ impl SettingsOverlayState {
                             fg: crate::term::palette::Color::Default,
                             bg: crate::term::palette::Color::Default,
                             attrs: crate::term::grid::CellAttrs::DIM,
+                            ..CellStyle::default()
                         }
                     } else if palette.toc_cursor_reverse {
                         row_style
@@ -676,6 +779,7 @@ impl SettingsOverlayState {
                 fg: crate::term::palette::Color::Default,
                 bg: crate::term::palette::Color::Default,
                 attrs: crate::term::grid::CellAttrs::DIM,
+                ..CellStyle::default()
             }
         } else if is_cursor && palette.toc_cursor_reverse {
             row_style
@@ -687,6 +791,7 @@ impl SettingsOverlayState {
                 fg: crate::term::palette::Color::Default,
                 bg: crate::term::palette::Color::Default,
                 attrs: crate::term::grid::CellAttrs::DIM,
+                ..CellStyle::default()
             }
         } else if is_cursor && palette.toc_cursor_reverse {
             row_style
@@ -695,31 +800,6 @@ impl SettingsOverlayState {
         };
 
         match item {
-            SettingItem::RenderMode => {
-                let val = settings.render_mode.label();
-                let vw = policy.str_width(val) as u16;
-                let x = slot_end.saturating_sub(vw).max(slot_start);
-                grid.put_str(x, y, vw, val, policy, row_style);
-            }
-            SettingItem::GfxFont => {
-                let val = resolve_font_entry(&settings.gfx_font).label;
-                let fitted = truncate_to_width(val, slot_w, policy);
-                let vw = policy.str_width(&fitted) as u16;
-                let x = slot_end.saturating_sub(vw).max(slot_start);
-                grid.put_str(x, y, vw, &fitted, policy, row_style);
-            }
-            SettingItem::GfxFontSize => {
-                let val = settings.gfx_font_size.to_string();
-                let vw = policy.str_width(&val) as u16;
-                let x = slot_end.saturating_sub(vw).max(slot_start);
-                grid.put_str(x, y, vw, &val, policy, row_style);
-            }
-            SettingItem::GfxLineHeight => {
-                let val = format!("{:.1}", settings.gfx_line_height());
-                let vw = policy.str_width(&val) as u16;
-                let x = slot_end.saturating_sub(vw).max(slot_start);
-                grid.put_str(x, y, vw, &val, policy, row_style);
-            }
             SettingItem::ContentWidth => {
                 let num = format!("{:>3}", settings.content_width);
                 let num_w = policy.str_width(&num) as u16;
@@ -770,31 +850,14 @@ impl SettingsOverlayState {
                 let x = slot_end.saturating_sub(gw as u16).max(slot_start);
                 grid.put_grapheme(x, y, glyph, gw, st);
             }
-            SettingItem::LineSpacing => {
-                let val = settings.line_spacing.label();
-                let vw = policy.str_width(val) as u16;
-                let x = slot_end.saturating_sub(vw).max(slot_start);
-                grid.put_str(x, y, vw, val, policy, row_style);
-            }
-            SettingItem::ParagraphSpacing => {
-                let val = settings.paragraph_spacing.to_string();
+            SettingItem::ResetDefaults => {}
+            _ => {
+                let val =
+                    truncate_to_width(&Self::format_item_value(item, settings), slot_w, policy);
                 let vw = policy.str_width(&val) as u16;
                 let x = slot_end.saturating_sub(vw).max(slot_start);
                 grid.put_str(x, y, vw, &val, policy, row_style);
             }
-            SettingItem::CjkLetterSpacing => {
-                let val = settings.cjk_letter_spacing.label();
-                let vw = policy.str_width(val) as u16;
-                let x = slot_end.saturating_sub(vw).max(slot_start);
-                grid.put_str(x, y, vw, val, policy, row_style);
-            }
-            SettingItem::Columns => {
-                let val = settings.columns.label();
-                let vw = policy.str_width(val) as u16;
-                let x = slot_end.saturating_sub(vw).max(slot_start);
-                grid.put_str(x, y, vw, val, policy, row_style);
-            }
-            SettingItem::ResetDefaults => {}
         }
     }
 }
@@ -802,178 +865,111 @@ impl SettingsOverlayState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{CjkLetterSpacing, ColumnMode, LineSpacing, RenderMode};
     use crate::term::grid::FrameRenderer;
     use std::num::NonZeroU16;
 
-    #[test]
-    fn settings_overlay_borderless_visual_controls_and_mode_filtering() {
-        let mut ui = SettingsOverlayState::default();
-        let mut settings = Settings::default();
-        ui.open_for_mode(false);
-
-        assert_eq!(
-            ui.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut settings, 140, 40),
-            SettingsAction::Changed {
-                layout_changed: true,
-                render_mode_changed: true,
-            }
+    fn render(ui: &mut SettingsOverlayState, settings: &Settings, cols: u16, rows: u16) -> String {
+        let mut renderer = FrameRenderer::new(cols, rows);
+        ui.paint(
+            renderer.grid_mut(),
+            settings,
+            &WidthPolicy::narrow(),
+            &Palette::fallback(),
         );
-        assert_eq!(settings.render_mode, RenderMode::Graphics);
-        settings.render_mode = RenderMode::Auto;
-
-        ui.cursor = 1;
-        let act = ui.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut settings, 140, 40);
-        assert_eq!(
-            act,
-            SettingsAction::Changed {
-                layout_changed: true,
-                render_mode_changed: false,
-            }
-        );
-        assert_eq!(settings.content_width, 68);
-
-        let rect = ui.rect(140, 40);
-        let (dec_x, _) = SettingsOverlayState::control_columns(rect);
-        let click_dec = MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: dec_x,
-            row: rect.y + 2,
-            modifiers: crossterm::event::KeyModifiers::NONE,
-        };
-        assert_eq!(
-            ui.handle_mouse(click_dec, &mut settings, 140, 40),
-            SettingsAction::Changed {
-                layout_changed: true,
-                render_mode_changed: false,
-            }
-        );
-        assert_eq!(settings.content_width, 64);
-
-        settings.line_spacing = LineSpacing::Compact;
-        settings.cjk_letter_spacing = CjkLetterSpacing::Wide;
-        settings.columns = ColumnMode::Single;
-        settings.justify = false;
-        let reset_row = rect.y + TEXT_ITEMS.len() as u16 + 1;
-        let click_reset = MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: rect.x + 4,
-            row: reset_row,
-            modifiers: crossterm::event::KeyModifiers::NONE,
-        };
-        assert_eq!(
-            ui.handle_mouse(click_reset, &mut settings, 140, 40),
-            SettingsAction::Changed {
-                layout_changed: true,
-                render_mode_changed: false,
-            }
-        );
-        assert_eq!(settings, Settings::default());
-
-        let policy = WidthPolicy::narrow();
-        let palette = Palette::fallback();
-
-        ui.open_for_mode(false);
-        ui.cursor = 0;
-        let mut renderer = FrameRenderer::new(140, 40);
-        ui.paint(renderer.grid_mut(), &settings, &policy, &palette);
         let (bytes, _) = renderer.encode_frame();
         let mut vt = vt100::Parser::new(
-            NonZeroU16::new(40).unwrap(),
-            NonZeroU16::new(140).unwrap(),
+            NonZeroU16::new(rows).unwrap(),
+            NonZeroU16::new(cols).unwrap(),
             0,
         );
         vt.process(bytes);
-        let text_screen = vt.screen().contents();
-        for forbidden in [
-            "┌",
-            "┐",
-            "└",
-            "┘",
-            "│",
-            "Esc",
-            "Font",
-            "Font Size",
-            "Line Height",
-        ] {
-            assert!(
-                !text_screen.contains(forbidden),
-                "text settings must not contain `{forbidden}`:\n{text_screen}"
-            );
-        }
-        for req in [
-            "Renderer",
-            "Width",
-            "Line Gap",
-            "Para Gap",
-            "Indent",
-            "Justify",
-            "Char Gap",
-            "Columns",
-            "Header",
-            "Auto Copy",
-            "Reset",
-            "━",
-            "●",
-        ] {
-            assert!(
-                text_screen.contains(req),
-                "text settings missing `{req}`:\n{text_screen}"
-            );
-        }
-        assert_eq!(text_screen.matches('‹').count(), 1);
-        assert_eq!(text_screen.matches('›').count(), 1);
-        let srect = ui.rect(140, 40);
-        assert!(
-            vt.screen()
-                .cell(srect.y, srect.x)
-                .map(|c| c.inverse())
-                .unwrap_or(false),
-            "fallback settings panel border padding must carry SGR 7 reverse"
-        );
-        assert!(
-            vt.screen()
-                .cell(srect.y + 1, srect.x + 2)
-                .map(|c| !c.inverse() && c.bold())
-                .unwrap_or(false),
-            "fallback settings active cursor row must render as non-reversed bold cutout"
-        );
+        vt.screen().contents()
+    }
 
+    fn select(ui: &mut SettingsOverlayState, item: SettingItem) {
+        ui.cursor = visible_setting_items(ui.gfx_active)
+            .iter()
+            .position(|i| *i == item)
+            .unwrap();
+    }
+
+    fn press(ui: &mut SettingsOverlayState, s: &mut Settings, code: KeyCode) -> SettingsAction {
+        ui.handle_key(KeyEvent::from(code), s, 140, 40)
+    }
+
+    #[test]
+    fn each_renderer_lists_only_its_own_settings() {
+        let mut ui = SettingsOverlayState::default();
+        let settings = Settings::default();
+        for gfx in [false, true] {
+            ui.open_for_mode(gfx);
+            let screen = render(&mut ui, &settings, 140, 40);
+            for item in visible_setting_items(gfx) {
+                assert!(screen.contains(item.label()), "{item:?}:\n{screen}");
+            }
+            assert_eq!(screen.contains("Text size"), gfx);
+            assert_eq!(screen.contains("Letter gap"), !gfx);
+            assert_eq!(screen.matches('‹').count(), 1);
+        }
+    }
+
+    #[test]
+    fn every_item_can_be_reached_and_seen_in_a_short_terminal() {
+        let mut ui = SettingsOverlayState::default();
+        let mut settings = Settings::default();
         ui.open_for_mode(true);
-        ui.cursor = 1;
-        renderer.grid_mut().clear();
-        ui.paint(renderer.grid_mut(), &settings, &policy, &palette);
-        let (gbytes, _) = renderer.encode_frame();
-        vt.process(gbytes);
-        let gfx_screen = vt.screen().contents();
-        for forbidden in ["┌", "│", "Line Gap", "Char Gap"] {
-            assert!(
-                !gfx_screen.contains(forbidden),
-                "gfx settings must not contain `{forbidden}`:\n{gfx_screen}"
-            );
+        for item in visible_setting_items(true) {
+            assert!(render(&mut ui, &settings, 60, 10).contains(item.label()));
+            ui.handle_key(KeyEvent::from(KeyCode::Down), &mut settings, 60, 10);
         }
-        for req in [
-            "Renderer",
-            "Font",
-            "Font Size",
-            "Line Height",
-            "1.6",
-            "19",
-            "Width",
-            "Para Gap",
-            "Indent",
-            "Justify",
-            "Columns",
-            "Header",
-            "Auto Copy",
-            "Reset",
-        ] {
-            assert!(
-                gfx_screen.contains(req),
-                "gfx settings missing `{req}`:\n{gfx_screen}"
-            );
-        }
-        assert_eq!(gfx_screen.matches('‹').count(), 1);
-        assert_eq!(gfx_screen.matches('›').count(), 1);
+    }
+
+    #[test]
+    fn arrows_step_values_and_clicks_hit_the_same_controls() {
+        let mut ui = SettingsOverlayState::default();
+        let mut settings = Settings::default();
+        ui.open_for_mode(false);
+        select(&mut ui, SettingItem::ContentWidth);
+        let before = settings.content_width;
+        press(&mut ui, &mut settings, KeyCode::Right);
+        assert!(settings.content_width > before);
+
+        let rect = ui.rect(140, 40);
+        let (dec_x, _) = SettingsOverlayState::control_columns(rect);
+        let row = build_panel_rows(TEXT_ITEMS)
+            .iter()
+            .position(|r| matches!(r, PanelRow::Item(i) if *i == ui.cursor))
+            .unwrap() as u16;
+        ui.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: dec_x,
+                row: rect.y + row,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+            &mut settings,
+            140,
+            40,
+        );
+        assert_eq!(settings.content_width, before);
+    }
+
+    #[test]
+    fn reset_needs_a_second_press_and_moving_away_cancels_it() {
+        let mut ui = SettingsOverlayState::default();
+        let mut settings = Settings {
+            justify: false,
+            ..Settings::default()
+        };
+        ui.open_for_mode(false);
+        select(&mut ui, SettingItem::ResetDefaults);
+        press(&mut ui, &mut settings, KeyCode::Enter);
+        assert!(!settings.justify);
+        press(&mut ui, &mut settings, KeyCode::Up);
+        press(&mut ui, &mut settings, KeyCode::Down);
+        press(&mut ui, &mut settings, KeyCode::Enter);
+        assert!(!settings.justify);
+        press(&mut ui, &mut settings, KeyCode::Enter);
+        assert_eq!(settings, Settings::default());
     }
 }

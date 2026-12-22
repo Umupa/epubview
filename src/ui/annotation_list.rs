@@ -1,9 +1,25 @@
 use crate::annotations::{Annotation, HighlightColor};
 use crate::app::TocRect;
+use crate::i18n::{is_chinese, tr as text};
 use crate::layout::WidthPolicy;
 use crate::term::grid::{CellAttrs, CellGrid, CellStyle};
 use crate::term::palette::{Color, Palette};
 use crate::ui::{PanelTab, truncate_to_width};
+
+pub fn no_notes_text() -> &'static str {
+    text(
+        "Nothing here yet. Press v to pick a sentence",
+        "还没有笔记，按 v 挑一句喜欢的话",
+    )
+}
+
+pub fn untitled_chapter(idx: usize) -> String {
+    if is_chinese() {
+        format!("第 {} 章", idx + 1)
+    } else {
+        format!("Chapter {}", idx + 1)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TabBarHit {
@@ -54,9 +70,9 @@ pub fn paint_panel_tabs(
     };
 
     let ann_label = if ann_count > 0 {
-        format!("Notes {ann_count}")
+        format!("{} {ann_count}", text("Notes", "笔记"))
     } else {
-        "Notes".to_owned()
+        text("Notes", "笔记").to_owned()
     };
 
     let y = tr.tab_y;
@@ -65,7 +81,8 @@ pub fn paint_panel_tabs(
     let mut x = start_x;
 
     let toc_x_start = x;
-    let toc_w = grid.put_str(x, y, max_x.saturating_sub(x), "Contents", policy, toc_style);
+    let toc_label = text("Contents", "目录");
+    let toc_w = grid.put_str(x, y, max_x.saturating_sub(x), toc_label, policy, toc_style);
     x += toc_w;
     let toc_x_end = x;
 
@@ -111,7 +128,6 @@ pub struct AnnVisualRow {
 pub struct AnnotationListState {
     pub cursor: usize,
     pub scroll_row: usize,
-    pub confirm_delete_id: Option<String>,
     pub last_rows: Vec<AnnVisualRow>,
 }
 
@@ -120,14 +136,9 @@ impl AnnotationListState {
         if count == 0 {
             self.cursor = 0;
             self.scroll_row = 0;
-            self.confirm_delete_id = None;
         } else if self.cursor >= count {
             self.cursor = count - 1;
         }
-    }
-
-    pub fn cancel_delete(&mut self) {
-        self.confirm_delete_id = None;
     }
 
     pub fn selected_id<'a>(&self, annotations: &'a [Annotation]) -> Option<&'a str> {
@@ -144,7 +155,6 @@ impl AnnotationListState {
     ) where
         F: Fn(usize) -> String,
     {
-        self.confirm_delete_id = None;
         if self.cursor + 1 < annotations.len() {
             self.cursor += 1;
             self.ensure_cursor_visible(
@@ -168,7 +178,6 @@ impl AnnotationListState {
     ) where
         F: Fn(usize) -> String,
     {
-        self.confirm_delete_id = None;
         if self.cursor > 0 {
             self.cursor -= 1;
             self.ensure_cursor_visible(
@@ -243,17 +252,6 @@ impl AnnotationListState {
         }
     }
 
-    pub fn press_delete(&mut self, annotations: &[Annotation]) -> Option<String> {
-        let cur_id = self.selected_id(annotations)?.to_owned();
-        if self.confirm_delete_id.as_deref() == Some(cur_id.as_str()) {
-            self.confirm_delete_id = None;
-            Some(cur_id)
-        } else {
-            self.confirm_delete_id = Some(cur_id);
-            None
-        }
-    }
-
     pub fn hit_test_row(&self, rel_row: usize) -> Option<usize> {
         let idx = self.scroll_row + rel_row;
         self.last_rows.get(idx)?.ann_idx
@@ -285,7 +283,7 @@ impl AnnotationListState {
                 }
                 let raw_ch = chapter_title_for(ann.chapter);
                 let ch_label = if raw_ch.trim().is_empty() {
-                    format!("Chapter {}", ann.chapter + 1)
+                    untitled_chapter(ann.chapter)
                 } else {
                     raw_ch.trim().to_owned()
                 };
@@ -360,7 +358,7 @@ impl AnnotationListState {
                     tr.inner_x,
                     tr.list_y,
                     tr.inner_w,
-                    &truncate_to_width("No annotations", tr.inner_w, policy),
+                    &truncate_to_width(no_notes_text(), tr.inner_w, policy),
                     policy,
                     muted_style,
                 );
@@ -368,17 +366,11 @@ impl AnnotationListState {
             return;
         }
 
-        let has_confirm = self.confirm_delete_id.is_some();
-        let body_h = if has_confirm && tr.list_h > 1 {
-            tr.list_h - 1
-        } else {
-            tr.list_h
-        };
         let bar_w = policy.grapheme_width("▎").max(1);
         let text_x = tr.inner_x + bar_w as u16 + 1;
         let text_max_w = (tr.inner_x + tr.inner_w).saturating_sub(text_x);
 
-        for i in 0..body_h {
+        for i in 0..tr.list_h {
             let idx = self.scroll_row + i;
             let Some(vrow) = rows.get(idx) else {
                 break;
@@ -406,6 +398,7 @@ impl AnnotationListState {
                             fg: bar_fg,
                             bg: row_bg.bg,
                             attrs: row_bg.attrs,
+                            ..CellStyle::default()
                         }
                     } else {
                         palette.dot_on(bar_fg, panel_bg, false)
@@ -427,6 +420,7 @@ impl AnnotationListState {
                             fg: bar_fg,
                             bg: row_bg.bg,
                             attrs: row_bg.attrs,
+                            ..CellStyle::default()
                         }
                     } else {
                         palette.dot_on(bar_fg, panel_bg, false)
@@ -438,6 +432,7 @@ impl AnnotationListState {
                             fg: Color::Default,
                             bg: Color::Default,
                             attrs: CellAttrs::DIM,
+                            ..CellStyle::default()
                         }
                     } else if is_cursor && palette.toc_cursor_reverse {
                         row_bg
@@ -448,15 +443,6 @@ impl AnnotationListState {
                 }
                 AnnRowKind::Spacer => {}
             }
-        }
-
-        if has_confirm && tr.list_h >= 1 {
-            let cy = tr.list_y + (tr.list_h - 1) as u16;
-            let mut confirm_style = palette.cursor_style();
-            confirm_style.attrs = confirm_style.attrs.union(CellAttrs::BOLD);
-            grid.fill_rect(tr.outer_x, cy, tr.outer_w, 1, confirm_style);
-            let prompt = truncate_to_width("Delete? d / Esc", tr.inner_w, policy);
-            grid.put_str(tr.inner_x, cy, tr.inner_w, &prompt, policy, confirm_style);
         }
 
         self.last_rows = rows;
@@ -480,6 +466,7 @@ mod tests {
                 end: TextPos { block: 0, byte: 18 },
                 text: "First highlighted excerpt text".into(),
                 color: HighlightColor::Yellow,
+                style: Default::default(),
                 note: "First note line\nSecond note line".into(),
                 created: "2026-12-21T06:00:00Z".into(),
                 updated: "2026-12-21T06:00:00Z".into(),
@@ -492,6 +479,7 @@ mod tests {
                 end: TextPos { block: 2, byte: 12 },
                 text: "Second excerpt in same chapter".into(),
                 color: HighlightColor::Green,
+                style: Default::default(),
                 note: String::new(),
                 created: "2026-12-21T06:02:00Z".into(),
                 updated: "2026-12-21T06:02:00Z".into(),
@@ -504,29 +492,13 @@ mod tests {
                 end: TextPos { block: 2, byte: 12 },
                 text: "Chapter two excerpt without note".into(),
                 color: HighlightColor::Magenta,
+                style: Default::default(),
                 note: String::new(),
                 created: "2026-12-21T06:05:00Z".into(),
                 updated: "2026-12-21T06:05:00Z".into(),
                 stale: true,
             },
         ]
-    }
-
-    #[test]
-    fn delete_requires_two_step_confirmation_and_nav_cancels() {
-        let anns = sample_anns();
-        let policy = WidthPolicy::narrow();
-        let mut st = AnnotationListState::default();
-
-        assert_eq!(st.press_delete(&anns), None);
-        assert_eq!(st.confirm_delete_id.as_deref(), Some("1"));
-
-        st.move_down(&anns, |_| "Ch".into(), 28, 20, &policy);
-        assert_eq!(st.cursor, 1);
-        assert_eq!(st.confirm_delete_id, None);
-
-        assert_eq!(st.press_delete(&anns), None);
-        assert_eq!(st.press_delete(&anns).as_deref(), Some("1b"));
     }
 
     #[test]
