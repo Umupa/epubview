@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/demo.webp" width="100%" alt="在终端里使用 epv 打开鲁迅《野草》：封面展示、翻页阅读、字体与主题切换">
+  <img src="docs/assets/demo.gif" width="100%" alt="在终端里使用 epv 阅读鲁迅《野草》：翻页、划线、换字体、换底色、全书搜索与注释预览">
 </p>
 
 <p align="center">

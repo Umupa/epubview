@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/demo.webp" width="100%" alt="Opening Lu Xun's Wild Grass in epv: cover art, page turning, font switching, and theme transitions inside the terminal">
+  <img src="docs/assets/demo.gif" width="100%" alt="Reading Lu Xun's Wild Grass in epv: page turning, highlights, font switching, theme transitions, full-book search, and footnotes">
 </p>
 
 <p align="center">
