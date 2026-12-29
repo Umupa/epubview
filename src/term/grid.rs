@@ -15,6 +15,8 @@ impl CellAttrs {
     pub const UNDERLINE: Self = Self(1 << 3);
     pub const REVERSE: Self = Self(1 << 4);
     pub const UNDERCURL: Self = Self(1 << 5);
+    /// Present in the cells, never drawn.
+    pub const CONCEAL: Self = Self(1 << 6);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -567,6 +569,9 @@ fn write_sgr(buf: &mut Vec<u8>, style: CellStyle) {
     }
     if style.attrs.contains(CellAttrs::REVERSE) {
         buf.extend_from_slice(b";7");
+    }
+    if style.attrs.contains(CellAttrs::CONCEAL) {
+        buf.extend_from_slice(b";8");
     }
     if let Color::Rgb(r, g, b) = style.underline {
         buf.extend_from_slice(b";58:2::");

@@ -3,6 +3,9 @@ name = "epubview"
 version = "0.1.0"
 edition = "2024"
 description = "Minimalist terminal EPUB reader"
+license = "MIT"
+homepage = "https://epubview.kumi.im"
+repository = "https://github.com/Umupa/epubview"
 default-run = "epv"
 
 [lib]

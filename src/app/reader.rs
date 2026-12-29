@@ -3,6 +3,8 @@
 
 use std::ops::Range;
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use super::*;
 use crate::annotations::{Annotation, ResolvedHighlight};
 use crate::doc::{BlockKind, DocLink, LinkTarget};
@@ -501,6 +503,55 @@ impl App {
             }
         }
         Ok(out)
+    }
+
+    /// In graphics mode the page is a picture, so the terminal itself holds no words. Leave the
+    /// same page in the cells, concealed, for whatever reads the pane: `rex capture`,
+    /// `kitty @ get-text`, an agent in the next split, a screen reader.
+    pub(super) fn paint_page_text(&mut self) -> io::Result<()> {
+        let style = CellStyle {
+            attrs: CellAttrs::CONCEAL,
+            ..CellStyle::default()
+        };
+        let mut lines = vec![self.viewport.window.book.title().to_owned()];
+        for (ch, range) in self.visible_text()? {
+            lines.push(self.viewport.window.book.chapter_title(ch).to_owned());
+            let Some(doc) = self.viewport.window.doc_ref(ch) else {
+                continue;
+            };
+            for block in &doc.blocks {
+                let start = block.text_range.start.max(range.start) as usize;
+                let end = block.text_range.end.min(range.end) as usize;
+                lines.extend(doc.text.get(start..end).map(str::to_owned));
+            }
+        }
+        lines.dedup();
+        // Stay under the page image, so a terminal that ignores conceal still shows nothing extra.
+        let geom = self.geometry();
+        let (x, cols) = (geom.reader_x, geom.content_width);
+        let (mut row, bottom) = (2, self.rows.saturating_sub(1));
+        for line in lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+            let mut rest = line;
+            while !rest.is_empty() && row < bottom {
+                let mut width = 0;
+                let cut = rest
+                    .grapheme_indices(true)
+                    .find(|(_, g)| {
+                        width += self.policy.grapheme_width(g) as u16;
+                        width > cols
+                    })
+                    .map_or(rest.len(), |(i, _)| i);
+                if cut == 0 {
+                    break;
+                }
+                self.renderer
+                    .grid_mut()
+                    .put_str(x, row, cols, &rest[..cut], &self.policy, style);
+                rest = &rest[cut..];
+                row += 1;
+            }
+        }
+        Ok(())
     }
 
     // ---- links -------------------------------------------------------------------------------

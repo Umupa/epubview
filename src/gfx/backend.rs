@@ -36,7 +36,8 @@ const CHAPTER_LAYOUT_LRU: usize = 5;
 const PRERENDER_CACHE_CAP: usize = 6;
 const SCROLL_DIVIDER_HEIGHT_MULT: f64 = 3.2;
 
-const SCROLL_BODY_Z: i32 = -2;
+/// Over the concealed page text, see `paint_page_text`.
+const SCROLL_BODY_Z: i32 = 0;
 const PAGED_BODY_Z: i32 = 0;
 const SEL_BAND_Z: i32 = 1;
 const CHROME_BAR_Z: i32 = 2;

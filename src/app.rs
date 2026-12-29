@@ -2243,6 +2243,10 @@ impl App {
                         )
                     });
             }
+            // With nothing opaque on top, a terminal that ignores conceal would show the words twice.
+            if !too_small && !self.settings_store.settings.gfx_transparent {
+                self.paint_page_text()?;
+            }
             return Ok(());
         }
 
@@ -5162,6 +5166,13 @@ mod tests {
         };
 
         app.paint_frame().unwrap();
+        let (ch, range) = app.visible_text().unwrap().remove(0);
+        let doc = app.viewport.window.doc_ref(ch).unwrap();
+        let word = doc.text[range.start as usize..range.end as usize]
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
         let wire = app.gfx.as_ref().unwrap().wire_buf.clone();
         assert!(
             !wire.is_empty(),
@@ -5188,10 +5199,14 @@ mod tests {
             0,
         );
         vt.process(&out);
+        let cells = vt.screen().contents();
         assert!(
-            vt.screen().contents().trim().is_empty(),
-            "Graphics mode must not paint monospace chrome onto terminal cells, got: {:?}",
-            vt.screen().contents()
+            cells.contains(&word),
+            "the page must be readable from the pane, got: {cells:?}"
+        );
+        assert!(
+            out.windows(6).any(|w| w == b"\x1b[0;8m"),
+            "page text in the cells must be concealed"
         );
 
         let g = app.geometry();
